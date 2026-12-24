@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/everyx/legado-tts/compare/v0.1.0...v0.2.0) (2026-12-24)
+
+
+### Features
+
+* **httpapi:** 支持 stream=1 的 chunked 流式响应 ([9e95b63](https://github.com/everyx/legado-tts/commit/9e95b630e9a5a98bc920d407114c333488161d54))
+* **tts:** 支持边合成边输出的流式合成 ([2c39b21](https://github.com/everyx/legado-tts/commit/2c39b215b3e5a228346940c2ad9f0b4996b6f816))
+
 ## 0.1.0 (2026-12-24)
 
 
