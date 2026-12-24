@@ -130,7 +130,7 @@ func run() error {
 		}
 	}
 
-	streamer := &tts.EdgeStreamer{Proxy: cfg.Proxy, DialTimeout: cfg.DialTimeout}
+	streamer := &tts.EdgeStreamer{Proxy: cfg.Proxy, DialTimeout: cfg.DialTimeout, MaxIdle: cfg.MaxConcurrency}
 	synth := tts.New(tts.Config{
 		DefaultVoice:   cfg.DefaultVoice,
 		MaxTextRunes:   cfg.MaxTextRunes,
@@ -145,12 +145,19 @@ func run() error {
 
 	voiceSvc := voices.New(voices.NewEdgeFetcher(cfg.Proxy), cfg.VoiceCacheTTL)
 
-	// 启动时后台预热音色表，失败不影响启动（/tts 会降级为只做格式校验）
+	// 启动时后台预热音色表与一条 Edge 连接，失败不影响启动
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if _, err := voiceSvc.List(ctx); err != nil {
 			logger.Warn("预热音色表失败", "err", err)
+		}
+	}()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := streamer.Prewarm(ctx); err != nil {
+			logger.Warn("预热 Edge 连接失败", "err", err)
 		}
 	}()
 

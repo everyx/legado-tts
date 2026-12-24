@@ -11,4 +11,4 @@ require (
 	golang.org/x/net v0.22.0 // indirect
 )
 
-replace github.com/wujunwei928/edge-tts-go => github.com/everyx/edge-tts-go v0.0.3-0.20261224104815-7d2a18db18a8
+replace github.com/wujunwei928/edge-tts-go => github.com/everyx/edge-tts-go v0.0.3-0.20261224113440-831e9e983b0e
