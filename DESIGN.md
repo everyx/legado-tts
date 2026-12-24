@@ -15,7 +15,8 @@
      2. 握手失败不再丢弃 `*http.Response`：先 `resp.Body.Close()`，用 `Date` 头调 `HandleClientResponseError` 校时，再返回带 HTTP 状态码的导出错误类型（`HandshakeError{StatusCode}`），供服务层分类重试。
      3. `GetUnixTimestamp` 读时钟偏移时加锁（原 `clockSkewSeconds` 写有锁读无锁，`go test -race` 会报数据竞争）。
      4. `ListVoicesContext(ctx, proxy)`：resty 请求带 context。
-3. **服务端自己切段 + 拼 MP3**：原库把整段文本塞进一条 SSML 经 64KiB WS 消息发送、不分段，也不解析时间戳。服务按句切块逐段合成，MP3 帧首尾相接；`webm` 容器不能拼，多段时拒绝。切段在**原始文本**上做、转义在每段上做，避免把 `&amp;` 切断。
+     5. `StreamContextTo(ctx, w io.Writer)`：音频帧到达即写入 w，支持边合成边转发；`StreamContext` 改为其缓冲包装，行为不变。
+3. **服务端自己切段 + 拼 MP3**：原库把整段文本塞进一条 SSML 经 64KiB WS 消息发送、不分段，也不解析时间戳。服务按句切块逐段合成，MP3 帧首尾相接；`webm` 容器不能拼，多段时拒绝。切段在**原始文本**上做、转义在每段上做，避免把 `&amp;` 切断。默认整段缓冲后返回精确 `Content-Length`；带 `stream=1` 时边收 Edge 的音频帧边写出（HTTP chunked，无 `Content-Length`），首字节从「全部合成完」提前到「第一帧到达」——实测 4 段文本首字节 1.3s、总时长 6.3s。
 4. **参数全量透传并补齐 legado 直填体验**：edge 原生 `voice / rate / volume / pitch / format` 全支持，另加 `speed`（legado 的 `speakSpeed` 整数，10 = 1.0x），让 legado 官方默认模板 `?text={{encodeURIComponent(speakText)}}&speed={{speakSpeed}}` 直接可用，绕开 URL 模板里 `%` 编码的坑。库的 `proxy`、建连超时提升为服务端配置。**语速有效范围是 0.5x–2x**：实测上游把 `+100%/+200%/+400%` 截到同一结果（字节数相同）、`-50%/-90%/-100%` 相同；服务端显式把 rate 截到 `[-50%, +100%]`，legado 滑条 15–50 会落在 2.0x，不报错、不震荡。
 5. **文本预处理**：实测原库不转义 SSML（`text` 含 `&` 时上游返回 close 1007 `Invalid char '&' ... escape it`），服务层先剥控制字符，切段后对每段把 `& < >` 转成 `&amp; &lt; &gt;`；`voice` 原库零校验且直接拼进单引号属性，服务层强制正则白名单。
 
@@ -52,9 +53,11 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 | `volume` | `+0%` | `^[+-]?\d+%$`，不截断，上游自己处理 |
 | `pitch` | `+0Hz` | `^[+-]?\d+(Hz|%)$`，不截断，上游自己处理 |
 | `format` | `mp3` | `mp3`（48kbps）/ `mp3-hq`（96kbps）/ `webm`（24k 单声道 Opus） |
+| `stream` | `0` | `1`/`true` 启用流式响应；`0`/`false` 关闭。只影响响应方式，音频内容与缓存 key 不变 |
 
 - URL 查询串里 `+` 解码成空格：`rate=+10%` → `" 10%"`，归一化时去空格再补 `+`；`rate=30%` → `+30%`。
 - 成功：`200`，`Content-Type: audio/mpeg` 或 `audio/webm`，`Content-Length` 为精确字节数（整段缓冲后返回），`Cache-Control: no-store`，`X-Cache: HIT|MISS`，`X-Rate: <生效值>`（如 `+100%`）。
+- `stream=1` 成功：`200`，`Transfer-Encoding: chunked`（HTTP/1.1，无 `Content-Length`），`X-Accel-Buffering: no`（让 nginx 不缓冲），每收到一帧音频就 `Flush()`；缓存命中时仍走完整响应（带 `Content-Length`）并标 `X-Cache: HIT`。写出首字节后再出错无法改状态码，直接中断连接（`http.ErrAbortHandler`）让客户端感知流被截断。
 - 失败：`Content-Type: text/plain; charset=utf-8`，一句可行动的中文（如 `音色 zh-CN-Xxx 不存在，见 /voices`），状态码按下表：
 
 | 状态码 | 场景 |
@@ -84,6 +87,9 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 请求 → 参数校验/归一化（rate 截断） → 文本清洗(剥控制字符) → 按原始文本切段
      → [磁盘缓存命中?] → 逐段: 段内转义 → edge_tts.StreamContext(ctx)（信号量 + 重试 + 超时）
      → 校验/拼接 MP3 → 写缓存 → 200 + Content-Length
+
+stream=1 时：分段调 StreamContextTo(ctx, w) → 每段先过前缀校验（ID3 剥离/MPEG 同步）再逐帧写响应并 Flush
+     → 边写边攒整段音频，全部成功后写缓存；任意时刻失败：未写首字节按上面的错误响应，已写首字节则中断连接
 ```
 
 ### 4.1 切段
@@ -100,7 +106,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 
 ### 4.3 上游调用、超时、并发、重试
 
-- 每段：`edge_tts.NewCommunicate(段文本, SetVoice, SetRate, SetVolume, SetPitch, SetOutputFormat, SetProxy)` + `StreamContext(ctx)`；`CHUNK_TIMEOUT`（默认 30s）派生 ctx，补丁版在 ctx 到期时关闭 WS 连接并回收 goroutine。
+- 每段：`edge_tts.NewCommunicate(段文本, SetVoice, SetRate, SetVolume, SetPitch, SetOutputFormat, SetProxy)` + `StreamContext(ctx)`（流式用 `StreamContextTo(ctx, w)`）；`CHUNK_TIMEOUT`（默认 30s）派生 ctx，补丁版在 ctx 到期时关闭 WS 连接并回收 goroutine。流式下一段若在写出任何字节前失败仍按重试策略重试；本段已写出字节后失败不重试（避免重复音频），直接中断连接。
 - 并发闸门：进程级信号量 `MAX_CONCURRENCY`（默认 4），等位时 `select r.Context().Done()`，等位超时 `QUEUE_TIMEOUT`（默认 30s）→ 503。
 - 错误分类（补丁版握手失败带 HTTP 状态码，校时已在补丁内完成）：
   - 参数/音色类（close 1007 `Unsupported voice`、SSML 错误）→ 不重试，400（文本已转义仍出现则是服务端问题，记日志按 502）。
@@ -112,7 +118,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 ### 4.4 缓存（默认关闭）
 
 - `CACHE_DIR` 非空启用：磁盘 LRU，上限 `CACHE_MAX_MB`（默认 64）。key = SHA-256(`CACHE_SCHEMA|voice|rate|volume|pitch|format|chunkBytes|chunkMaxRunes|text`)，其中 `rate` 用截断后的生效值、`voice` 用解析默认后的生效值；`CACHE_SCHEMA` 常量在清洗/切段/拼接规则变化时加一。
-- 失败不缓存。legado 本地已按「文本+语速+源」缓存，服务端缓存收益在换端/清缓存重听和多设备共用。
+- 失败不缓存；流式请求在写响应的同时把整段音频攒进内存，全部成功后 `Put`（中途失败不落盘）。legado 本地已按「文本+语速+源」缓存，服务端缓存收益在换端/清缓存重听和多设备共用。
 
 ## 5. 配置项（flag 与环境变量二选一，flag 优先）
 
@@ -142,7 +148,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 
 ## 7. 已知限制与非目标
 
-- 非流式：整段合成完成后一次性返回（原库 `Stream()` 即整段缓冲）；legado 的流式朗读开关也能用，只是首字节时间 = 合成时间（实测短句约 1.3–1.5s，其中主要是 WS 握手）。不做字幕/时间戳（原库丢弃 word boundary）。
+- 默认非流式：整段合成完成后一次性返回精确 `Content-Length`（legado 的流式朗读开关也能用，只是首字节 = 合成完成时间）。需要低首字节延迟时请求带 `stream=1`：服务端逐帧转发 Edge 音频帧（HTTP chunked）；缓存的音频（`X-Cache: HIT`）仍是完整响应。不做字幕/时间戳（原库丢弃 word boundary）。
 - 语速上限 2.0x、下限 0.5x 是上游能力（实测截断），不是服务端选择；更高倍速超出本服务范围（legado 侧可用播放器倍速等其它手段）。
 - 不做多用户配额/账号；`AUTH_TOKEN` 是唯一鉴权。不换 TTS 供应商；不支持自定义 SSML（原库只暴露 prosody 四参数，全部透传）。
 - 上游限流/封禁/接口变更（Sec-MS-GEC 等）不可控：服务层做重试、校时和明确报错，接口变更需同步上游到 fork（`main` 分支 rebase/merge 上游后，补丁分支再变基）。

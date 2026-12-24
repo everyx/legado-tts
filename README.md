@@ -15,10 +15,10 @@ http://HOST:8080/tts?text={{encodeURIComponent(speakText)}}&speed={{speakSpeed}}
 需要固定音色/音量/音调时加参数：`&voice=zh-CN-YunxiNeural&volume=+0%25&pitch=+0Hz`（`%` 在 URL 里要写成 `%25`）。
 `contentType` 留空或填 `audio/.*`；`concurrentRate` 保持 `0`。
 
-**长文本（POST，URL 选项）**，绕过 GET URL 长度限制：
+**长文本（POST，URL 选项）**，绕过 GET URL 长度限制，加 `"stream":1` 边合成边播放（首字节更早，无需等整段合成完）：
 
 ```
-http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)}},"speed":{{speakSpeed}}}}
+http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)}},"speed":{{speakSpeed}},"stream":1}}
 ```
 
 **鉴权**：服务端设了 `AUTH_TOKEN` 时，引擎的 `header` 填 JSON 对象：
@@ -35,7 +35,7 @@ legado 的 `speakSpeed` 范围 5–50（10 = 1.0x）。服务端映射 `rate = (
 
 | 接口 | 说明 |
 |---|---|
-| `GET/POST /tts` | 合成音频。参数：`text`（必填）、`voice`、`rate`（如 `+10%`）、`speed`（legado 倍速，10=1.0x，与 `rate` 互斥）、`volume`、`pitch`（如 `+10Hz`/`-5%`）、`format`（`mp3` 默认 / `mp3-hq` / `webm`）。POST 支持 JSON 或表单 |
+| `GET/POST /tts` | 合成音频。参数：`text`（必填）、`voice`、`rate`（如 `+10%`）、`speed`（legado 倍速，10=1.0x，与 `rate` 互斥）、`volume`、`pitch`（如 `+10Hz`/`-5%`）、`format`（`mp3` 默认 / `mp3-hq` / `webm`）、`stream`（`1`/`true` 边合成边返回 chunked 流，默认整段返回）。POST 支持 JSON 或表单 |
 | `GET /voices` | 音色列表（JSON，可加 `locale=zh-CN`、`q=` 过滤） |
 | `GET /healthz` | 健康检查 |
 
@@ -73,3 +73,4 @@ REAL_EDGE=1 go test ./internal/tts -run RealEdge -v   # 真实调用 Edge 接口
 - 握手失败保留 HTTP 响应，校正时钟并返回带状态码的 `HandshakeError`。
 - `GetUnixTimestamp` 读时钟偏移加锁，修数据竞争。
 - `ListVoicesContext(ctx, proxy)`。
+- `StreamContextTo(ctx, w io.Writer)`：把音频帧按到达顺序写入 `w`，供服务端边合成边返回（`stream=1`）。
