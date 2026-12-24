@@ -20,3 +20,15 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: go build -trimpath -o /tmp/legado-tts .
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          build-args: |
+            VERSION=ci
