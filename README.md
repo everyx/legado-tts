@@ -96,3 +96,4 @@ REAL_EDGE=1 go test ./internal/tts -run RealEdge -v   # 真实调用 Edge 接口
 - `GetUnixTimestamp` 读时钟偏移加锁，修数据竞争。
 - `ListVoicesContext(ctx, proxy)`。
 - `StreamContextTo(ctx, w io.Writer)`：把音频帧按到达顺序写入 `w`，供服务端边合成边返回（`stream=1`）。
+- `Session`：可复用的 WebSocket 连接，同一条连接顺序发起多次合成，服务端用它做连接池，省掉每次请求的握手延迟。
