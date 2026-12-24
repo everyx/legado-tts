@@ -1,6 +1,7 @@
 package tts_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -76,4 +77,40 @@ func TestRealEdge(t *testing.T) {
 		t.Fatalf("voices fetch: len=%d err=%v", len(list), err)
 	}
 	t.Logf("voices: %d", len(list))
+
+	// 流式合成：应更早拿到首字节，且完整输出可解码
+	text := "第一句用于流式测试。第二句继续输出内容。第三句带 & 和 <符号>。第四句收尾。"
+	pStream, err := tts.NormalizeParams(tts.RawParams{Speed: "10", Voice: "zh-CN-YunxiNeural", Stream: "1"}, "zh-CN-YunxiNeural")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	var firstWrite time.Duration
+	startStream := time.Now()
+	w := writerFunc(func(b []byte) (int, error) {
+		if firstWrite == 0 {
+			firstWrite = time.Since(startStream)
+		}
+		return out.Write(b)
+	})
+	resStream, err := synth.SynthesizeStream(ctx, text, pStream, w)
+	total := time.Since(startStream)
+	if err != nil {
+		t.Fatalf("real stream synthesize failed: %v", err)
+	}
+	if resStream.Chunks < 2 {
+		t.Fatalf("expected multiple chunks, got %d", resStream.Chunks)
+	}
+	audio := out.Bytes()
+	if len(audio) < 1000 || audio[0] != 0xFF || audio[1]&0xE0 != 0xE0 {
+		t.Fatalf("unexpected streamed audio (len=%d)", len(audio))
+	}
+	if firstWrite == 0 || firstWrite >= total {
+		t.Fatalf("expected first byte before completion, first=%v total=%v", firstWrite, total)
+	}
+	t.Logf("stream: chunks=%d bytes=%d first_byte=%v total=%v", resStream.Chunks, len(audio), firstWrite.Round(time.Millisecond), total.Round(time.Millisecond))
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

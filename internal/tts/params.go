@@ -15,6 +15,7 @@ type Params struct {
 	Volume string
 	Pitch  string
 	Format string
+	Stream bool
 }
 
 // RawParams 是外部请求传入的原始值，空字符串表示未提供。
@@ -25,6 +26,7 @@ type RawParams struct {
 	Volume string
 	Pitch  string
 	Format string
+	Stream string
 }
 
 const (
@@ -100,6 +102,16 @@ func NormalizeParams(raw RawParams, defaultVoice string) (Params, error) {
 			return Params{}, errBad("format 不支持：" + f + "，可选 mp3、mp3-hq、webm")
 		}
 		p.Format = f
+	}
+
+	if st := strings.ToLower(strings.TrimSpace(raw.Stream)); st != "" {
+		switch st {
+		case "1", "true":
+			p.Stream = true
+		case "0", "false":
+		default:
+			return Params{}, errBad("stream 只支持 1/0/true/false")
+		}
 	}
 
 	return p, nil

@@ -3,6 +3,7 @@ package tts
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"time"
 
@@ -15,13 +16,18 @@ type Streamer interface {
 	Stream(ctx context.Context, text string, p Params) ([]byte, error)
 }
 
+// StreamingStreamer 是可选能力：把音频按到达顺序写入 w，边合成边输出。
+type StreamingStreamer interface {
+	StreamTo(ctx context.Context, text string, p Params, w io.Writer) error
+}
+
 // EdgeStreamer 用 edge-tts-go 访问微软 Edge 朗读接口。
 type EdgeStreamer struct {
 	Proxy       string
 	DialTimeout time.Duration
 }
 
-func (s *EdgeStreamer) Stream(ctx context.Context, text string, p Params) ([]byte, error) {
+func (s *EdgeStreamer) newCommunicate(text string, p Params) (*edge_tts.Communicate, error) {
 	opts := []edge_tts.CommunicateOption{
 		edge_tts.SetVoice(p.Voice),
 		edge_tts.SetRate(p.Rate),
@@ -35,10 +41,17 @@ func (s *EdgeStreamer) Stream(ctx context.Context, text string, p Params) ([]byt
 	if s.Proxy != "" {
 		opts = append(opts, edge_tts.SetProxy(s.Proxy))
 	}
-
 	c, err := edge_tts.NewCommunicate(text, opts...)
 	if err != nil {
 		return nil, &Error{Kind: KindBadRequest, Msg: "合成参数被拒绝：" + err.Error(), Err: err}
+	}
+	return c, nil
+}
+
+func (s *EdgeStreamer) Stream(ctx context.Context, text string, p Params) ([]byte, error) {
+	c, err := s.newCommunicate(text, p)
+	if err != nil {
+		return nil, err
 	}
 	data, err := c.StreamContext(ctx)
 	if err != nil {
@@ -46,6 +59,20 @@ func (s *EdgeStreamer) Stream(ctx context.Context, text string, p Params) ([]byt
 	}
 	return data, nil
 }
+
+// StreamTo 实现 StreamingStreamer：音频帧到达即写入 w。
+func (s *EdgeStreamer) StreamTo(ctx context.Context, text string, p Params, w io.Writer) error {
+	c, err := s.newCommunicate(text, p)
+	if err != nil {
+		return err
+	}
+	if err := c.StreamContextTo(ctx, w); err != nil {
+		return classifyEdgeError(ctx, err)
+	}
+	return nil
+}
+
+var _ StreamingStreamer = (*EdgeStreamer)(nil)
 
 func classifyEdgeError(ctx context.Context, err error) *Error {
 	switch {
