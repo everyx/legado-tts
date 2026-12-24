@@ -48,6 +48,12 @@ go build -o legado-tts .
 ./legado-tts --listen-addr :8080 --default-voice zh-CN-XiaoxiaoNeural
 ```
 
+Docker 镜像发布在 `ghcr.io/everyx/legado-tts`（tag：`latest`、`1.2.3`、`1.2`、`1`，支持 linux/amd64 与 arm64）：
+
+```bash
+docker run -d --name legado-tts -p 8080:8080 ghcr.io/everyx/legado-tts:latest
+```
+
 配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(1500)、`MAX_CONCURRENCY`(4)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`。
 
 运行前提：主机时钟用 NTP 同步（微软 Sec-MS-GEC 校验依赖时钟）；若放在公网请设 `AUTH_TOKEN` 并建议反代 HTTPS。
@@ -58,6 +64,8 @@ go build -o legado-tts .
 go test -race ./...
 REAL_EDGE=1 go test ./internal/tts -run RealEdge -v   # 真实调用 Edge 接口的集成测试
 ```
+
+发版走 Conventional Commits + release-please：合并 release PR 后自动打 tag/生成 CHANGELOG，并由 GitHub Actions 构建多架构镜像推送到 GHCR。CI（`.github/workflows/ci.yml`）在 push 与 PR 上跑 `go vet`、`go test -race`、`go build`。
 
 依赖的 edge-tts-go 补丁在 fork `github.com/everyx/edge-tts-go` 的 `feat/context-timeout` 分支（`go.mod` 通过 `replace` 指向该提交），补丁说明见下：
 
