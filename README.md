@@ -54,6 +54,28 @@ Docker 镜像发布在 `ghcr.io/everyx/legado-tts`（tag：`latest`、`1.2.3`、
 docker run -d --name legado-tts -p 8080:8080 ghcr.io/everyx/legado-tts:latest
 ```
 
+### 磁盘缓存（可选）
+
+`CACHE_DIR` 非空才启用（默认关闭），按「音色/语速/音量/音调/格式/文本」做 key 缓存整段音频，上限 `CACHE_MAX_MB`（默认 64，按最后修改时间淘汰最旧文件）。
+
+镜像以 distroless `nonroot` 用户运行（uid/gid 均为 `65532`），启用缓存时该目录必须对 65532 可写，否则服务启动即报错退出。镜像已预建 `/cache` 并归属 65532，可直接挂卷：
+
+```bash
+# 命名卷（推荐，目录归属由镜像继承）
+docker run -d --name legado-tts -p 8080:8080 \
+  -e CACHE_DIR=/cache -e CACHE_MAX_MB=256 \
+  -v legado-tts-cache:/cache \
+  ghcr.io/everyx/legado-tts:latest
+
+# 宿主机目录（需先 chown 给 65532）
+mkdir -p /opt/legado-tts/cache && chown -R 65532:65532 /opt/legado-tts/cache
+docker run -d --name legado-tts -p 8080:8080 \
+  -e CACHE_DIR=/cache -v /opt/legado-tts/cache:/cache \
+  ghcr.io/everyx/legado-tts:latest
+```
+
+命中缓存的响应带 `X-Cache: HIT`（流式请求命中缓存时回退为带 `Content-Length` 的完整响应）；合成失败不写缓存。
+
 配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(1500)、`MAX_CONCURRENCY`(4)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`。
 
 运行前提：主机时钟用 NTP 同步（微软 Sec-MS-GEC 校验依赖时钟）；若放在公网请设 `AUTH_TOKEN` 并建议反代 HTTPS。
