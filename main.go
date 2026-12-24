@@ -18,6 +18,8 @@ import (
 	"github.com/everyx/legado-tts/internal/voices"
 )
 
+var version = "dev"
+
 type config struct {
 	ListenAddr     string
 	DefaultVoice   string
@@ -33,6 +35,7 @@ type config struct {
 	CacheDir       string
 	CacheMaxMB     int
 	AuthToken      string
+	ShowVersion    bool
 }
 
 func envStr(key, def string) string {
@@ -76,6 +79,7 @@ func parseConfig() (config, error) {
 	flag.StringVar(&cfg.CacheDir, "cache-dir", envStr("CACHE_DIR", ""), "磁盘缓存目录（空 = 不缓存）")
 	flag.IntVar(&cfg.CacheMaxMB, "cache-max-mb", envInt("CACHE_MAX_MB", 64), "磁盘缓存上限 MB")
 	flag.StringVar(&cfg.AuthToken, "auth-token", envStr("AUTH_TOKEN", ""), "可选鉴权 token（Authorization: Bearer <token>）")
+	flag.BoolVar(&cfg.ShowVersion, "version", false, "打印版本号并退出")
 	flag.Parse()
 
 	if cfg.MaxTextRunes < 1 {
@@ -110,6 +114,10 @@ func run() error {
 	cfg, err := parseConfig()
 	if err != nil {
 		return err
+	}
+	if cfg.ShowVersion {
+		fmt.Println(version)
+		return nil
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
