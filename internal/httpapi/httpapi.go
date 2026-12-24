@@ -108,7 +108,7 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 
 	params, err := tts.NormalizeParams(tts.RawParams{
 		Voice: raw.Voice, Rate: raw.Rate, Speed: raw.Speed,
-		Volume: raw.Volume, Pitch: raw.Pitch, Format: raw.Format,
+		Volume: raw.Volume, Pitch: raw.Pitch, Format: raw.Format, Stream: raw.Stream,
 	}, s.cfg.DefaultVoice)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -116,6 +116,11 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 	}
 	if known, exists := s.cfg.Voices.Check(params.Voice); known && !exists {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("音色 %s 不存在，见 /voices", params.Voice))
+		return
+	}
+
+	if params.Stream {
+		s.serveStream(w, r, raw.Text, params)
 		return
 	}
 
@@ -128,29 +133,87 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, msg)
 		return
 	}
+	writeFullAudio(w, res.ContentType, res.EffectiveRate, res.CacheHit, res.Audio)
+}
 
+// serveStream 处理 stream=1：边合成边写出 chunked 音频。
+// 写出开始后若合成失败，无法再改状态码/错误文案，直接中断连接让客户端感知流被截断。
+func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, text string, params tts.Params) {
+	sr := &streamResponseWriter{w: w, contentType: params.ContentType(), rate: params.Rate}
+	res, err := s.cfg.Synthesizer.SynthesizeStream(r.Context(), text, params, sr)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if sr.started {
+			panic(http.ErrAbortHandler)
+		}
+		status, msg := mapError(err)
+		writeErr(w, status, msg)
+		return
+	}
+	if res.Cached != nil {
+		writeFullAudio(w, res.ContentType, res.EffectiveRate, true, res.Cached)
+		return
+	}
+	if !sr.started {
+		writeErr(w, http.StatusBadGateway, "上游返回空音频")
+	}
+}
+
+func writeFullAudio(w http.ResponseWriter, contentType, effectiveRate string, cacheHit bool, audio []byte) {
 	h := w.Header()
-	h.Set("Content-Type", res.ContentType)
-	h.Set("Content-Length", strconv.Itoa(len(res.Audio)))
+	h.Set("Content-Type", contentType)
+	h.Set("Content-Length", strconv.Itoa(len(audio)))
 	h.Set("Cache-Control", "no-store")
-	if res.CacheHit {
+	if cacheHit {
 		h.Set("X-Cache", "HIT")
 	} else {
 		h.Set("X-Cache", "MISS")
 	}
-	h.Set("X-Rate", res.EffectiveRate)
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(writeDeadline))
-	}
+	h.Set("X-Rate", effectiveRate)
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(writeDeadline))
 	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
+	_, _ = w.Write(audio)
+}
+
+type streamResponseWriter struct {
+	w           http.ResponseWriter
+	contentType string
+	rate        string
+	started     bool
+	rc          *http.ResponseController
+}
+
+func (s *streamResponseWriter) Write(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
 	}
-	_, _ = w.Write(res.Audio)
+	if s.rc == nil {
+		s.rc = http.NewResponseController(s.w)
+	}
+	if !s.started {
+		h := s.w.Header()
+		h.Set("Content-Type", s.contentType)
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Cache", "MISS")
+		h.Set("X-Rate", s.rate)
+		h.Set("X-Accel-Buffering", "no")
+		_ = s.rc.SetWriteDeadline(time.Now().Add(writeDeadline))
+		s.w.WriteHeader(http.StatusOK)
+		s.started = true
+	}
+	_ = s.rc.SetWriteDeadline(time.Now().Add(writeDeadline))
+	n, err := s.w.Write(b)
+	if err == nil {
+		_ = s.rc.Flush()
+	}
+	return n, err
 }
 
 type rawRequest struct {
-	Text, Voice, Rate, Speed, Volume, Pitch, Format string
+	Text, Voice, Rate, Speed, Volume, Pitch, Format, Stream string
 }
 
 func parseRequest(r *http.Request, w http.ResponseWriter) (rawRequest, error) {
@@ -179,6 +242,12 @@ func parseRequest(r *http.Request, w http.ResponseWriter) (rawRequest, error) {
 				vals[k] = vv
 			case json.Number:
 				vals[k] = vv.String()
+			case bool:
+				if vv {
+					vals[k] = "1"
+				} else {
+					vals[k] = "0"
+				}
 			default:
 				return rawRequest{}, fmt.Errorf("参数 %s 类型不支持（需为字符串或数字）", k)
 			}
@@ -201,6 +270,7 @@ func rawFromValues(get func(string) string) rawRequest {
 		Volume: get("volume"),
 		Pitch:  get("pitch"),
 		Format: get("format"),
+		Stream: get("stream"),
 	}
 }
 
@@ -266,23 +336,33 @@ func (s *Server) logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w}
+		logIt := func() {
+			if rec.status == 0 {
+				rec.status = http.StatusOK
+			}
+			attrs := []any{
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", rec.status,
+				"bytes", rec.bytes,
+				"dur_ms", time.Since(start).Milliseconds(),
+			}
+			if v := rec.Header().Get("X-Cache"); v != "" {
+				attrs = append(attrs, "cache", v)
+			}
+			if v := rec.Header().Get("X-Rate"); v != "" {
+				attrs = append(attrs, "rate", v)
+			}
+			s.log.Info("request", attrs...)
+		}
+		// 流式中断会用 panic(http.ErrAbortHandler) 断开连接，仍需留下日志
+		defer func() {
+			rec2 := recover()
+			logIt()
+			if rec2 != nil {
+				panic(rec2)
+			}
+		}()
 		next.ServeHTTP(rec, r)
-		if rec.status == 0 {
-			rec.status = http.StatusOK
-		}
-		attrs := []any{
-			"method", r.Method,
-			"path", r.URL.Path,
-			"status", rec.status,
-			"bytes", rec.bytes,
-			"dur_ms", time.Since(start).Milliseconds(),
-		}
-		if v := rec.Header().Get("X-Cache"); v != "" {
-			attrs = append(attrs, "cache", v)
-		}
-		if v := rec.Header().Get("X-Rate"); v != "" {
-			attrs = append(attrs, "rate", v)
-		}
-		s.log.Info("request", attrs...)
 	})
 }
