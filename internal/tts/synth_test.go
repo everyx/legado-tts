@@ -40,13 +40,14 @@ func (f *fakeStreamer) Texts() []string {
 
 func testConfig() Config {
 	return Config{
-		DefaultVoice:   "zh-CN-YunxiNeural",
-		MaxTextRunes:   1000,
-		ChunkMaxRunes:  20,
-		ChunkBytes:     200,
-		MaxConcurrency: 2,
-		QueueTimeout:   200 * time.Millisecond,
-		ChunkTimeout:   2 * time.Second,
+		DefaultVoice:     "zh-CN-YunxiNeural",
+		MaxTextRunes:     1000,
+		ChunkMaxRunes:    20,
+		ChunkBytes:       200,
+		MaxConcurrency:   2,
+		ChunkConcurrency: 1,
+		QueueTimeout:     200 * time.Millisecond,
+		ChunkTimeout:     2 * time.Second,
 	}
 }
 
