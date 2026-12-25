@@ -74,9 +74,15 @@ docker run -d --name legado-tts -p 8080:8080 \
   ghcr.io/everyx/legado-tts:latest
 ```
 
-命中缓存的响应带 `X-Cache: HIT`（流式请求命中缓存时回退为带 `Content-Length` 的完整响应）；合成失败不写缓存。
+命中缓存的响应带 `X-Cache: HIT`（流式请求命中缓存时回退为带 `Content-Length` 的完整响应）；合成失败不写缓存。缓存临时文件使用唯一名后原子替换，同 key 并发写不交错。
 
-配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(500)、`MAX_CONCURRENCY`(4)、`CHUNK_CONCURRENCY`(2)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`。
+配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(500)、`MAX_CONCURRENCY`(4)、`CHUNK_CONCURRENCY`(2)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`RETRY_BUDGET`(45s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`。
+
+### 重试、合并与日志
+
+- **请求级重试预算 `RETRY_BUDGET`（默认 45s）**：瞬时上游/连接错误（含超时、429；403 最多重试 1 次）在预算内按指数退避 + ±20% jitter 重试，只计失败尝试耗时与退避、成功不计入；每次尝试超时同时受 `CHUNK_TIMEOUT` 与剩余预算约束。最坏失败等待：顺序路径 ≤ `RETRY_BUDGET`，流式并行预取 ≤ 2×`RETRY_BUDGET`（默认约 90s，仍低于 legado 300s 读超时；若 `RETRY_BUDGET` 调到 >140s 则不再保证）。因预算耗尽新段首次尝试也可能被截断，属硬上界取舍。
+- **同请求 single-flight**：相同 key 的并发请求（legado 段落流式朗读常见重复拉取）合并为一次上游合成，流式等待者边到边写；首个创建者决定流式/非流式执行方式。正常合并共享响应 `X-Cache: MISS`；flight 创建时二次缓存确认命中则返回完整 `X-Cache: HIT`（带 `Content-Length`）响应。共享流式请求会保留整段音频缓冲（最多 `max(2, MAX_CONCURRENCY)` 个 flight，超出回退直写，不新增内存上限）。
+- **日志**：失败请求/attempt 以 WARN 结构化记录 `req`（key 前 12 位）、`chunk`、`attempt`、`kind`、`msg`、`err`（底层错误，单行截断 ≤400 rune）、`elapsed_ms`、`retry_in_ms`、`runes`、`stream`、`format`、`voice`、`rate`、`bytes`；不记录正文；重试恢复记 INFO。
 
 运行前提：主机时钟用 NTP 同步（微软 Sec-MS-GEC 校验依赖时钟）；若放在公网请设 `AUTH_TOKEN` 并建议反代 HTTPS。
 

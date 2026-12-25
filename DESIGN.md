@@ -66,9 +66,9 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 | 400 | 参数语法/取值错误、音色不存在、webm 多段、`speed` 与 `rate` 同传 |
 | 401 | `AUTH_TOKEN` 已配但不匹配 |
 | 413 | 请求体超 128KiB 或文本超 `MAX_TEXT_RUNES` |
-| 502 | 上游失败且非超时（重试耗尽、空音频/音色下线、拼接前缀异常、403 校时后仍失败） |
-| 503 | 等并发位超时（`QUEUE_TIMEOUT`）或 `/voices` 无缓存且刷新失败 |
-| 504 | 单段合成超时且重试耗尽 |
+| 502 | 上游失败且非超时（请求重试预算内仍失败、空音频/音色下线、拼接前缀异常、403 校时后最多重试 1 次仍失败、429 退避后仍失败） |
+| 503 | 等并发位超时（`QUEUE_TIMEOUT`）或预算内等位耗尽（`KindBusy`）或 `/voices` 无缓存且刷新失败 |
+| 504 | 单段合成超时且重试后仍超时，或重试预算耗尽且无更具体的上游错误 |
 
 - 请求体用 `http.MaxBytesReader` 限 128KiB；`r.Context()` 取消时立即退出等位与处理。
 
@@ -80,7 +80,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 
 ### 3.3 `GET /healthz`
 
-`200` + `{"voicesCached":bool,"inflight":int,"queued":int}`。不主动拨测上游。
+`200` + `{"voicesCached":bool,"inflight":int,"queued":int,"flights":int,"waiters":int}`。`flights` 为当前可合并的在途请求组数，`waiters` 为等待这些 flight 的请求数（含创建者）；不主动拨测上游。
 
 ## 4. 合成流水线
 
@@ -114,19 +114,40 @@ stream=1 时：
 
 - 每段：通过 `EdgeStreamer` 的连接池借一条 `edge_tts.Session`，在其上执行一次合成（`Synthesize(ctx, 段文本, w, SetVoice, SetRate, SetVolume, SetPitch, SetOutputFormat)`，流式与非流式共用）；`CHUNK_TIMEOUT`（默认 30s）派生 ctx，补丁版在 ctx 到期时关闭 WS 连接并回收 goroutine。流式下一段若在写出任何字节前失败仍按重试策略重试；本段已写出字节后失败不重试（避免重复音频），直接中断连接。
 - 连接池：池大小 `MAX_CONCURRENCY`，空闲超过 45s 或连接存活超过 3 分钟即关闭；启动时后台预热至多 2 条连接。借出的连接若在写出任何字节前失败（多为上游已关闭空闲连接），立即丢弃并换新连接重试一次，不消耗外层重试次数；成功后归还池中。实测本地未命中请求首字节从 ~1.3s 降到 0.4–0.8s。
-- 流式预取（仅 `stream=1`）：第 1 段占 1 个全局名额，预取 worker = `min(CHUNK_CONCURRENCY-1, MAX_CONCURRENCY-1)`（≤0 时退化为逐段串行流式）；第 1 段先流式输出，收到其**首字节后**才启动后续段预取（避免预取与第 1 段抢全局并发名额），预取按索引顺序投放、窗口 = worker 数 + 1（同一时刻最多提前合成 worker+1 段，避免长文本一次性把整段音频堆进内存）。非流式始终逐段顺序合成。任一段失败会取消其余在途段并优先返回真实错误；预取等并发名额超时（KindBusy）不重试、不中断流，改为在主循环同步重试该段一次；已写出首字节后失败仍中断连接。
+- 流式预取（仅 `stream=1`）：第 1 段占 1 个全局名额，预取 worker = `min(CHUNK_CONCURRENCY-1, MAX_CONCURRENCY-1)`（≤0 时退化为逐段串行流式）；第 1 段先流式输出，收到其**首字节后**才启动后续段预取（避免预取与第 1 段抢全局并发名额），预取按索引顺序投放、窗口 = worker 数 + 1（同一时刻最多提前合成 worker+1 段，避免长文本一次性把整段音频堆进内存）。非流式始终逐段顺序合成。任一段失败会取消其余在途段并优先返回真实错误；预取等并发名额超时（`KindBusy`）立即交回（不写 shared lastErr），主循环在 chunk0 结束后用**同一 `chunkRetryState` 与同一预算**以 `retryBusy=true` 兜底，尝试次数跨两段累计不重置；已写出首字节后失败仍中断连接。
 - 并发闸门：进程级信号量 `MAX_CONCURRENCY`（默认 4），等位时 `select r.Context().Done()`，等位超时 `QUEUE_TIMEOUT`（默认 30s）→ 503。
-- 错误分类（补丁版握手失败带 HTTP 状态码，校时已在补丁内完成）：
-  - 参数/音色类（close 1007 `Unsupported voice`、SSML 错误）→ 不重试，400（文本已转义仍出现则是服务端问题，记日志按 502）。
-  - `NoAudioReceived`（多为音色已下线或静默失败）→ 不重试，502，提示用 `/voices` 核对音色。
-  - 握手 403 → 重试一次（补丁已按响应 `Date` 校时）；仍 403 返回 502，文案带「检查主机时钟（NTP）」。
-  - 握手 429 / 5xx、连接/读写错误、超时 → 每段最多 3 次尝试，退避 300ms / 1s；重试耗尽后最后为超时 → 504，否则 502。
-- `DIAL_TIMEOUT`（默认 20s）传给 `SetReceiveTimeout`，只管建连。
+- 错误分类（按 `classifyEdgeError` 实际映射；补丁版握手失败带 HTTP 状态码，校时已在补丁内完成）：
+  - `errors.Is(err, NoAudioReceived)`（上游静默无音频，多为音色下线）→ `KindVoiceUnavailable` 不重试，502；非法 MP3 前缀/空音频（本地校验失败）→ `KindUpstream` 在预算内重试（缓冲与流式统一在 attempt 内校验），耗尽 502。
+  - 握手 `HandshakeError`：403 → `KindForbidden` 最多重试 1 次（无退避，已按响应 `Date` 校时），仍失败 502；429 → `KindRateLimited` 预算内重试（退避 `max(2s, jitteredBase)`）；其它状态 → `KindUpstream` 预算内重试，502。
+  - 上游错误消息含 `Unsupported voice` → `KindBadRequest` 不重试，400（attempt 仅 Debug 不 WARN）；含 `close 1007`（其它 SSML 拒绝）→ `KindUpstream` 预算内重试，耗尽 502；连接/读写错误、5xx、超时 → `KindUpstream`/`KindTimeout` 预算内重试，耗尽按最后错误映射 502/504。
+  - 403 第二把无退避（`retry_in_ms=0`），仍失败返回 502 且保留 cause/文案「检查主机时钟（NTP）」；其余可重试错误退避序列（第 1..7 次失败后）`300ms, 800ms, 1.5s, 3s, 5s, 5s, 5s` 各叠 ±20% jitter，单段最多 **8 次**尝试。
+- **请求级重试预算 `RETRY_BUDGET`（默认 45s）**：每个请求/flight 共享一个 `retryBudget`，只扣失败 attempt 的实际耗时（封顶本次 allowance）和退避等待（先扣后睡）；成功合成耗时不扣。单次 attempt 额度 `allowance = min(remaining, QUEUE_TIMEOUT + CHUNK_TIMEOUT)`，`attemptCtx` 覆盖等名额+合成，合成内层仍受 `CHUNK_TIMEOUT` 限制；创建 `chunkCtx` 时比较 deadline，只有 attempt deadline **严格早于** `now+CHUNK_TIMEOUT` 才归预算所有（相等归 `CHUNK_TIMEOUT`），且只有 deadline 类错误才判为预算截断。
+  - **上界口径**：顺序路径（非流式/串行流式/单段）额外失败等待 ≤ `RETRY_BUDGET`；流式并行预取不做启动预留，并发失败时账本扣减和可超过预算，门控在 `remaining<=0` 后不再启动新 attempt，每个已启动 attempt 墙钟 ≤ 其 allowance ≤ `RETRY_BUDGET`，在途上限 `P = min(CHUNK_CONCURRENCY, MAX_CONCURRENCY) + 1`，故**失败活动墙钟并集 ≤ 2 × RETRY_BUDGET**（默认 45s → 约 90s，小于 legado 300s 单次读超时；配置超过约 140s 时该 2× 保证不再小于 300s，文档提示）。预算消耗后新段首次 attempt 也会受剩余额度门控，可能截断本可成功的慢合成——这是硬上界的明确取舍。
+  - **终局优先级**（父 ctx 存活前提下）：父 ctx 取消/超时覆盖一切 → `BadRequest`/`VoiceUnavailable` 立即返回 → 流式已 emit 不重试 → acquire 失败固定 `KindBusy`（最终 503 覆盖先前 Upstream）→ 合成阶段预算截断保留本段 `localErr`/共享 `lastErr`（无则 504「上游合成超时」）→ 正常失败记 local/shared（403 首次也入账）后按次数/预算/退避决定重试；门控无任何 lastErr 时返回 504「重试预算耗尽」（不经过「上游合成超时」文案归一）。
+  - **错误日志（默认 Info 可见）**：每次失败 attempt 记 WARN：`req`（cache key 前 12 位）、`chunk`、`attempt`、`kind`、`msg`、`err`（底层 cause）、`elapsed_ms`、`retry_in_ms`、`runes`（全文）、`stream`、`format`、`voice`、`rate`；父 ctx 取消、`KindBadRequest`、预取 `Busy(false)` 降为 Debug；重试后成功记 INFO `chunk retry recovered`。HTTP 失败与流式 abort 记 WARN：`event`（`tts failed` 或 `stream aborted after response started`）、`stage`、`status`、`kind`、`msg`、`err`、`req`、`runes`、`stream`、`format`、`voice`、`rate`、`bytes`；首字节前 `bad_request` 不额外 WARN，abort 无条件 WARN（`status=200`）。`msg`/`err` 单行化并按 rune 截断到 ≤400（含结尾省略号），不记录请求正文/SSML。
+- `DIAL_TIMEOUT`（默认 20s）传给 `SetReceiveTimeout`，只管建连；`EdgeStreamer.run` 池内换新连接重试 1 次不计入外层 8 次 attempt（每外层 attempt 最多 2 次连接交互）。
 
 ### 4.4 缓存（默认关闭）
 
 - `CACHE_DIR` 非空启用：磁盘 LRU（`Get` 命中刷新文件 mtime，淘汰按最近访问），上限 `CACHE_MAX_MB`（默认 64）。key = SHA-256(`CACHE_SCHEMA|voice|rate|volume|pitch|format|chunkBytes|chunkMaxRunes|text`)，其中 `rate` 用截断后的生效值、`voice` 用解析默认后的生效值；`CACHE_SCHEMA` 常量在清洗/切段/拼接规则变化时加一。
 - 失败不缓存；流式请求在写响应的同时把整段音频攒进内存，全部成功后 `Put`（中途失败不落盘）。legado 本地已按「文本+语速+源」缓存，服务端缓存收益在换端/清缓存重听和多设备共用。
+- flight 执行开头会做一次**缓存二次确认 `Get`**：若首个请求 miss 后、创建 flight 前另一请求刚 `Put` 完成，则 flight 不再调上游，直接以缓存音频完成；流式等待者返回 `Cached` 全量响应（`X-Cache: HIT`、带 `Content-Length`），非流式返回 `CacheHit=true`，不再 `Put`。
+- `diskCache.Put` 临时文件使用唯一名 `key.<原子递增序号>.tmp`（保持 `.tmp` 后缀供淘汰跳过），再原子 rename 到 `key`；同 key 并发 Put 不产生交错文件。
+
+### 4.5 同请求 single-flight 合并（flight）
+
+- 目的：legado 段落流式朗读的 downloader 与 ExoPlayer `CacheDataSource` 会同时拉同一段（线上日志正常段落成对出现且开始时间重叠、`cache=MISS`），服务端按相同 key 合并为一次上游合成。
+- key 与缓存 key 相同（`voice|rate|volume|pitch|format|chunkBytes|chunkMaxRunes|text`，**不含 `stream`**）；首个创建者决定执行模式（流式走现有 pipeline，非流式走逐段顺序合成），加入者按各自模式读取同一缓冲。`maxFlights = max(2, MAX_CONCURRENCY)`，仅**新 key**且 active flights 达上限时回退非共享直写/直算（保持现有行为与内存特性；已有 key 的 join 不受限）。
+- 状态机（单把 `Synthesizer.flightMu` 守护 map 与每个 flight 的 `buf/err/done/closed/cacheHit/waiters/notify`；持锁段用局部闭包 + `defer Unlock`，锁内只做 append/快照拷贝/状态/关闭重建 notify，解锁后再做网络写、Cache.Get/Put、cancel、日志）：
+  1. `joinFlight`：命中 `!done && !closed` → `waiters++`；否则新建（`waiters=1, notify`），解锁后 `go runFlight`。禁止加入 closed/done。
+  2. waiter 句柄恰好一次 leave：`waiters--`；若 `waiters==0 && !done` → `closed=true`、从 map 删除、解锁后 `cancel()`（零 waiter 取消上游；首个客户端断开不影响其他 waiter）。`flightCtx = WithCancel(WithoutCancel(ctx))`，`runFlight` defer 调 `cancel()`。
+  3. `flightWriter.Write` 锁内 append 并广播（关闭旧 notify 重建），不阻塞；flight closed/done 后返回 `errFlightClosed` 让执行收尾。
+  4. waiter 读循环：锁内快照 `cacheHit/offset/len(buf)/done/notify`；先检查 `cacheHit`（命中返回 `Cached` 全量，不写字节），再拷贝新增字节到局部切片后解锁写网络/响应；无新字节则等 notify 或自身 ctx。
+  5. 完成顺序：`runFlight` 开头二次缓存确认（独立 recover，panic 按 miss）→ 实际执行（流式/非流式复用 `runStream`/`runBuffered`，写入 `flightWriter`）→ 成功且 Cache 存在时锁外 `Cache.Put`（独立 recover，panic 只 WARN 不影响成功）→ `finishFlight(f, buf, cacheHit, err)` 在**同一锁段**写 `buf/cacheHit/err/done`、从 map 摘除、close notify 广播；幂等。流式 waiter 必须**先排空缓冲字节再观察 err**：flight 已产出字节后失败 → 所有流式 waiter 写出相同前缀并返回错误（httpapi `started=true` abort）；0 字节失败 → 所有流式 waiter 未写字节返回 `text/plain` 错误；非流式 waiter 不写字节直接返回 err。
+  6. `runFlight` 顶层 `defer recover`：执行期 panic 转 `KindUpstream "上游合成失败：内部错误"` 并走同一 `finishFlight`，waiter 不挂死、进程不崩；`Cache.Get/Put` 经入口共用的 `safeCacheGet/safeCachePut` 各自独立 recover（覆盖直接与 flight 路径）。waiter 自身写客户端失败：leave 并返回 `normalizeWriteError` 的 `KindCanceled`，不影响其他 waiter。
+- 缓存二次确认命中：在无任何字节产出前同一临界区置 `buf=缓存音频, cacheHit=true, done=true`；流式 waiter 每轮拷贝前检查 `cacheHit`，直接返回 `StreamResult{Cached: buf, CacheHit: true}`（`X-Cache: HIT`、带 `Content-Length`，无双写）；非流式返回 `CacheHit=true`。
+- 合并共享的正常响应 `X-Cache` 仍为 `MISS`，`CacheHit=false`；`Result.Audio`/`StreamResult.Cached` 在共享/命中场景可能是只读共享切片，调用方不得修改。
+- 内存与已知窗口：共享流式 flight 必须保留整段音频缓冲（后加入者从 offset 0 读取）；`maxFlights × 最长文本（8000 rune，mp3-hq 约 14–24MB/整段）` 约数十 MB，**该上界不含回退直写路径**（回退启用 Cache 时沿用现有全量保留）。接受极低概率同 key 重复合成/覆盖：全部 waiter 取消时旧 flight 可能在锁外 Put，新请求新建 flight；回退直写与新 flight 也可并存。唯一临时名保证缓存文件完整，不保证写入先后。
 
 ## 5. 配置项（flag 与环境变量二选一，flag 优先）
 
@@ -140,6 +161,7 @@ stream=1 时：
 | `MAX_CONCURRENCY` | 4 | 全局上游并发 |
 | `CHUNK_CONCURRENCY` | 2 | 流式预取 worker 数上限：预取 worker = `min(值-1, MAX_CONCURRENCY-1)`，1 表示关闭预取；非流式不受影响 |
 | `QUEUE_TIMEOUT` / `CHUNK_TIMEOUT` / `DIAL_TIMEOUT` | 30s / 30s / 20s | 等位 / 单段合成 / 建连 |
+| `RETRY_BUDGET` | 45s | 每请求/flight 失败重试时间预算（只计失败尝试耗时与退避，成功不扣；`tts.New` 对 ≤0 兜底 45s；顺序路径额外失败等待 ≤ 预算，并行预取并集 ≤ 2×预算） |
 | `VOICE_CACHE_TTL` | 24h | 音色表缓存 |
 | `CACHE_DIR` / `CACHE_MAX_MB` | 空 / 64 | 空 = 不缓存 |
 | `AUTH_TOKEN` | 空 | 非空时要求 `Authorization: Bearer <token>`，失败 401 text/plain |
@@ -150,10 +172,10 @@ stream=1 时：
 - 依赖：fork 版 `edge-tts-go`（`go.mod replace` 指向 fork 补丁分支的 commit 伪版本；补丁与 PR 说明都放 fork 仓库里，本仓库不复制源码、不建 `third_party`）；其余只用标准库：`net/http`（Go 1.22 路由）、`log/slog`。不引框架。
 - 结构：
   - `main.go`：配置解析、装配、启动与优雅关闭
-  - `internal/tts`：清洗、切段、转义、拼接、缓存、并发/重试编排。上游调用抽象为可注入接口 `streamer interface { Stream(ctx, text string, p Params) ([]byte, error) }`，真实实现包 `edge_tts`，测试注入阻塞/超时/各类错误/带 ID3 的假实现
+  - `internal/tts`：清洗、切段、转义、拼接、缓存、并发/重试（`retry.go` 请求级预算/统一重试/attempt 日志）、single-flight（`flight.go`）编排。上游调用抽象为可注入接口 `streamer interface { Stream(ctx, text string, p Params) ([]byte, error) }`，真实实现包 `edge_tts`，测试注入阻塞/超时/各类错误/带 ID3 的假实现
   - `internal/voices`：DTO 映射、缓存、single-flight、校验
   - `internal/httpapi`：`/tts`、`/voices`、`/healthz`、鉴权、错误格式化
-- 测试：单测覆盖参数归一化（含 `speed`、`+`/空格、截断、`10.0`）、切段边界（实体跨边界、硬切、长句）、转义、错误响应契约（状态码 + `text/plain`）、ctx 超时后 goroutine 与许可回收、重试分类、ID3 剥离与拼接；并发测试带 `-race`；`TestRealEdge` 真实调用（`-run RealEdge` 才跑）：单段、多段拼接、长文本、错误音色。
+- 测试：单测覆盖参数归一化（含 `speed`、`+`/空格、截断、`10.0`）、切段边界（实体跨边界、硬切、长句）、转义、错误响应契约（状态码 + `text/plain`）、ctx 超时后 goroutine 与许可回收、重试分类、ID3 剥离与拼接；并发测试带 `-race`；新增重试预算/截断判定/日志字段/合并共享（同 key 并发、流式边到边、二次缓存命中、取消、panic、有界回退、唯一临时文件）测试；`TestRealEdge` 真实调用（`-run RealEdge` 才跑）：单段、多段拼接、长文本、错误音色。
 
 ## 7. 已知限制与非目标
 
@@ -162,3 +184,5 @@ stream=1 时：
 - 不做多用户配额/账号；`AUTH_TOKEN` 是唯一鉴权。不换 TTS 供应商；不支持自定义 SSML（原库只暴露 prosody 四参数，全部透传）。
 - 上游限流/封禁/接口变更（Sec-MS-GEC 等）不可控：服务层做重试、校时和明确报错，接口变更需同步上游到 fork（`main` 分支 rebase/merge 上游后，补丁分支再变基）。
 - MP3 跨段拼接存在编码器 delay 造成的微小接缝；若未来上游加 ID3/Xing 帧，剥离逻辑只处理 ID3v2，Xing 需届时处理。
+- 重试预算是请求级“额外失败等待”上限：真实故障持续期间，单请求最坏多等约 `RETRY_BUDGET`（并行预取 ≤2×预算）后返回 502/504，legado 侧仍可能将该段按静音跳过或暂停（客户端行为）；日志可定位每次 attempt 与最终原因。
+- single-flight 共享流式请求会保留整段音频缓冲，内存上界见 §4.5（不含满 flight 回退路径）；legado 重复请求共享同一方言/模式时收益最大，混合 stream/non-stream 时后加入者的首字节会延迟到首次缓冲产出；缓存二次确认命中流式响应带 `Content-Length` 属正常特例。
