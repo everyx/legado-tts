@@ -76,7 +76,7 @@ docker run -d --name legado-tts -p 8080:8080 \
 
 命中缓存的响应带 `X-Cache: HIT`（流式请求命中缓存时回退为带 `Content-Length` 的完整响应）；合成失败不写缓存。
 
-配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(1500)、`MAX_CONCURRENCY`(4)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`。
+配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(500)、`MAX_CONCURRENCY`(4)、`CHUNK_CONCURRENCY`(2)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`。
 
 运行前提：主机时钟用 NTP 同步（微软 Sec-MS-GEC 校验依赖时钟）；若放在公网请设 `AUTH_TOKEN` 并建议反代 HTTPS。
 
