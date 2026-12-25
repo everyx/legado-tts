@@ -62,6 +62,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"voicesCached": s.cfg.Voices.Cached(),
 		"inflight":     st.Inflight,
 		"queued":       st.Queued,
+		"flights":      st.Flights,
+		"waiters":      st.Waiters,
 	})
 }
 
@@ -394,7 +396,7 @@ func truncateLogText(in string) string {
 	if utf8.RuneCountInString(out) <= maxRunes {
 		return out
 	}
-	return string([]rune(out)[:maxRunes]) + "…"
+	return string([]rune(out)[:maxRunes-1]) + "…"
 }
 
 func (s *Server) logTTSError(event, stage string, r *http.Request, err error, rawText string, params tts.Params, status, startedBytes int) {

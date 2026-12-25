@@ -37,6 +37,7 @@ type Config struct {
 
 // Result 是一次合成请求的产物。
 type Result struct {
+	// Audio 在缓存命中/合并共享时可能为只读共享切片，调用方不得修改。
 	Audio         []byte
 	ContentType   string
 	EffectiveRate string
@@ -50,14 +51,17 @@ type StreamResult struct {
 	ContentType   string
 	EffectiveRate string
 	CacheHit      bool
-	Cached        []byte
-	Chunks        int
+	// Cached 非空时为整段音频（可能为只读共享切片），调用方不得修改。
+	Cached []byte
+	Chunks int
 }
 
 // Stats 是并发观测数据。
 type Stats struct {
 	Inflight int
 	Queued   int
+	Flights  int
+	Waiters  int
 }
 
 // Synthesizer 负责清洗、切段、重试、并发控制、缓存与拼接。
@@ -67,6 +71,9 @@ type Synthesizer struct {
 	gate     chan struct{}
 	queued   atomic.Int64
 	log      *slog.Logger
+
+	flightMu sync.Mutex
+	flights  map[string]*flight
 }
 
 // New 创建合成器。
@@ -88,12 +95,22 @@ func New(cfg Config, streamer Streamer) *Synthesizer {
 		streamer: streamer,
 		gate:     make(chan struct{}, cfg.MaxConcurrency),
 		log:      cfg.Logger,
+		flights:  make(map[string]*flight),
 	}
 }
 
 // Stats 返回当前并发状态。
 func (s *Synthesizer) Stats() Stats {
-	return Stats{Inflight: len(s.gate), Queued: int(s.queued.Load())}
+	var flights, waiters int
+	func() {
+		s.flightMu.Lock()
+		defer s.flightMu.Unlock()
+		flights = len(s.flights)
+		for _, f := range s.flights {
+			waiters += f.waiters
+		}
+	}()
+	return Stats{Inflight: len(s.gate), Queued: int(s.queued.Load()), Flights: flights, Waiters: waiters}
 }
 
 type prepared struct {
@@ -161,29 +178,64 @@ func (s *Synthesizer) Synthesize(ctx context.Context, text string, p Params) (Re
 		return Result{}, err
 	}
 
-	if s.cfg.Cache != nil {
-		if data, ok := s.cfg.Cache.Get(prep.key); ok {
-			return Result{Audio: data, ContentType: p.ContentType(), EffectiveRate: p.Rate, CacheHit: true, Chunks: len(prep.chunks)}, nil
+	if data, ok := s.safeCacheGet(prep.key); ok {
+		return Result{Audio: data, ContentType: p.ContentType(), EffectiveRate: p.Rate, CacheHit: true, Chunks: len(prep.chunks)}, nil
+	}
+	if f := s.joinFlight(ctx, prep, p, false); f != nil {
+		audio, cacheHit, e := s.waitFlightBuffered(ctx, f)
+		if e != nil {
+			return Result{}, e
 		}
+		return Result{Audio: audio, ContentType: p.ContentType(), EffectiveRate: p.Rate, CacheHit: cacheHit, Chunks: len(prep.chunks)}, nil
 	}
 
+	var buf bytes.Buffer
+	if err := s.runGuarded("synthesize panic", prep.key, func() error {
+		return s.runBuffered(ctx, prep, p, &buf, s.newRetryBudget())
+	}); err != nil {
+		return Result{}, err
+	}
+	audio := buf.Bytes()
+	s.safeCachePut(prep.key, audio)
+	return Result{Audio: audio, ContentType: p.ContentType(), EffectiveRate: p.Rate, Chunks: len(prep.chunks)}, nil
+}
+
+// runBuffered 顺序合成所有段并写入 dst（整段缓冲路径与 flight 共用）。
+func (s *Synthesizer) runBuffered(ctx context.Context, prep prepared, p Params, dst io.Writer, budget *retryBudget) error {
 	isMP3 := p.Format != FormatWebM
-	audio := make([]byte, 0, 32*1024)
-	budget := s.newRetryBudget()
 	for i, chunk := range prep.chunks {
 		state := &chunkRetryState{}
 		data, err := s.synthOne(ctx, chunk, p, isMP3, true, budget, state, s.chunkMeta(prep, p, i))
 		if err != nil {
-			return Result{}, err
+			return err
 		}
-		audio = append(audio, data...)
+		if err := writeAll(dst, data); err != nil {
+			return normalizeWriteError(ctx, err)
+		}
 		s.log.Debug("chunk synthesized", "index", i, "bytes", len(data))
 	}
+	return nil
+}
 
-	if s.cfg.Cache != nil {
-		s.cfg.Cache.Put(prep.key, audio)
+// runStream 流式写出所有段（串行或预取流水线；直写与 flight 共用）。
+func (s *Synthesizer) runStream(ctx context.Context, prep prepared, p Params, dst io.Writer, budget *retryBudget) error {
+	isMP3 := p.Format != FormatWebM
+	// 流式时第 1 段占 1 个全局名额，预取 worker 数 = min(ChunkConcurrency-1, MaxConcurrency-1)
+	streamWorkers := s.cfg.ChunkConcurrency - 1
+	if streamWorkers > s.cfg.MaxConcurrency-1 {
+		streamWorkers = s.cfg.MaxConcurrency - 1
 	}
-	return Result{Audio: audio, ContentType: p.ContentType(), EffectiveRate: p.Rate, Chunks: len(prep.chunks)}, nil
+	if len(prep.chunks) == 1 || streamWorkers < 1 {
+		for i, chunk := range prep.chunks {
+			state := &chunkRetryState{}
+			if err := s.streamChunk(ctx, EscapeSSML(chunk), p, dst, isMP3, budget, state, s.chunkMeta(prep, p, i)); err != nil {
+				return err
+			}
+			s.log.Debug("chunk streamed", "index", i)
+		}
+		return nil
+	}
+	return s.streamChunksPipelined(ctx, prep, p, dst, isMP3, streamWorkers, budget)
 }
 
 // synthOne 合成并校验单段（整段缓冲）。
@@ -212,12 +264,21 @@ func (s *Synthesizer) SynthesizeStream(ctx context.Context, text string, p Param
 		return StreamResult{}, err
 	}
 	res := StreamResult{ContentType: p.ContentType(), EffectiveRate: p.Rate, Chunks: len(prep.chunks)}
-	if s.cfg.Cache != nil {
-		if data, ok := s.cfg.Cache.Get(prep.key); ok {
-			res.CacheHit = true
-			res.Cached = data
-			return res, nil
+	if data, ok := s.safeCacheGet(prep.key); ok {
+		res.CacheHit = true
+		res.Cached = data
+		return res, nil
+	}
+	if f := s.joinFlight(ctx, prep, p, true); f != nil {
+		cached, hit, e := s.waitFlightStream(ctx, f, w)
+		if e != nil {
+			return StreamResult{}, e
 		}
+		if hit {
+			res.CacheHit = true
+			res.Cached = cached
+		}
+		return res, nil
 	}
 
 	dst := w
@@ -225,29 +286,12 @@ func (s *Synthesizer) SynthesizeStream(ctx context.Context, text string, p Param
 	if s.cfg.Cache != nil {
 		dst = io.MultiWriter(w, byteSink{&full})
 	}
-	isMP3 := p.Format != FormatWebM
-	budget := s.newRetryBudget()
-	// 流式时第 1 段占 1 个全局名额，预取 worker 数 = min(ChunkConcurrency-1, MaxConcurrency-1)
-	streamWorkers := s.cfg.ChunkConcurrency - 1
-	if streamWorkers > s.cfg.MaxConcurrency-1 {
-		streamWorkers = s.cfg.MaxConcurrency - 1
+	if err := s.runGuarded("synthesize stream panic", prep.key, func() error {
+		return s.runStream(ctx, prep, p, dst, s.newRetryBudget())
+	}); err != nil {
+		return StreamResult{}, err
 	}
-	if len(prep.chunks) == 1 || streamWorkers < 1 {
-		for i, chunk := range prep.chunks {
-			state := &chunkRetryState{}
-			if err := s.streamChunk(ctx, EscapeSSML(chunk), p, dst, isMP3, budget, state, s.chunkMeta(prep, p, i)); err != nil {
-				return StreamResult{}, err
-			}
-			s.log.Debug("chunk streamed", "index", i)
-		}
-	} else {
-		if err := s.streamChunksPipelined(ctx, prep, p, dst, isMP3, streamWorkers, budget); err != nil {
-			return StreamResult{}, err
-		}
-	}
-	if s.cfg.Cache != nil {
-		s.cfg.Cache.Put(prep.key, full)
-	}
+	s.safeCachePut(prep.key, full)
 	return res, nil
 }
 
