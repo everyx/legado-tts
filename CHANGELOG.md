@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0](https://github.com/everyx/legado-tts/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* **httpapi:** 流式中断记录错误日志 ([1ce7b27](https://github.com/everyx/legado-tts/commit/1ce7b276f60bdcb559d23d3af0d9481a4c89f77f))
+* **tts:** 复用 Edge WebSocket 连接降低首字节延迟 ([bd5b8a3](https://github.com/everyx/legado-tts/commit/bd5b8a376380caf8c8ace01869eeec4e88d0b054))
+* **tts:** 流式多段预取 ([6c9253b](https://github.com/everyx/legado-tts/commit/6c9253b28bd2bc3516b132baef6928809655f028))
+* 新增 CHUNK_CONCURRENCY 配置并默认切段 500 字 ([c60eaa4](https://github.com/everyx/legado-tts/commit/c60eaa4a9efd71f37a43058c3c5291a4cd52b9d4))
+
+
+### Bug Fixes
+
+* **tts:** 缓存命中刷新 mtime 实现真 LRU ([a93489b](https://github.com/everyx/legado-tts/commit/a93489ba6bea77dbcb7b95670bc66f0979a1068b))
+
 ## [0.2.0](https://github.com/everyx/legado-tts/compare/v0.1.0...v0.2.0) (2026-12-24)
 
 
