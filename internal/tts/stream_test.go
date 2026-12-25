@@ -12,13 +12,23 @@ import (
 )
 
 type fakeStreamStreamer struct {
-	mu    sync.Mutex
-	calls int
-	texts []string
-	fn    func(ctx context.Context, call int, text string, p Params, w io.Writer) error
+	mu          sync.Mutex
+	calls       int
+	streamCalls int
+	texts       []string
+	fn          func(ctx context.Context, call int, text string, p Params, w io.Writer) error
+	streamFn    func(ctx context.Context, text string, p Params) ([]byte, error)
 }
 
 func (f *fakeStreamStreamer) Stream(ctx context.Context, text string, p Params) ([]byte, error) {
+	f.mu.Lock()
+	f.streamCalls++
+	f.texts = append(f.texts, text)
+	fn := f.streamFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, text, p)
+	}
 	return nil, errors.New("Stream should not be called when StreamingStreamer is available")
 }
 
@@ -30,6 +40,12 @@ func (f *fakeStreamStreamer) StreamTo(ctx context.Context, text string, p Params
 	fn := f.fn
 	f.mu.Unlock()
 	return fn(ctx, call, text, p, w)
+}
+
+func (f *fakeStreamStreamer) StreamCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.streamCalls
 }
 
 func (f *fakeStreamStreamer) Calls() int {
