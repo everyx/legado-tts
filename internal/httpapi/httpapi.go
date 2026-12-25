@@ -130,6 +130,7 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 			return // 客户端已断开，无需写响应
 		}
 		status, msg := mapError(err)
+		s.logTTSError("tts failed", "synthesize", r, err, raw.Text, params, status, 0)
 		writeErr(w, status, msg)
 		return
 	}
@@ -146,10 +147,11 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, text string
 			return
 		}
 		if sr.started {
-			s.log.Warn("stream aborted after response started", "err", err.Error(), "bytes", sr.bytes)
+			s.logTTSError("stream aborted after response started", "stream_abort", r, err, text, params, http.StatusOK, sr.bytes)
 			panic(http.ErrAbortHandler)
 		}
 		status, msg := mapError(err)
+		s.logTTSError("tts failed", "stream", r, err, text, params, status, 0)
 		writeErr(w, status, msg)
 		return
 	}
@@ -158,6 +160,8 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, text string
 		return
 	}
 	if !sr.started {
+		emptyErr := &tts.Error{Kind: tts.KindUpstream, Msg: "上游返回空音频"}
+		s.logTTSError("tts failed", "stream_empty", r, emptyErr, text, params, http.StatusBadGateway, 0)
 		writeErr(w, http.StatusBadGateway, "上游返回空音频")
 	}
 }
@@ -368,4 +372,62 @@ func (s *Server) logMiddleware(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(rec, r)
 	})
+}
+
+// truncateLogText 单行化并按 rune 截断到 400 以内。
+func truncateLogText(in string) string {
+	if in == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(in))
+	for _, r := range in {
+		switch r {
+		case '\r', '\n', '\t':
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	const maxRunes = 400
+	if utf8.RuneCountInString(out) <= maxRunes {
+		return out
+	}
+	return string([]rune(out)[:maxRunes]) + "…"
+}
+
+func (s *Server) logTTSError(event, stage string, r *http.Request, err error, rawText string, params tts.Params, status, startedBytes int) {
+	kind := "unknown"
+	msg := err.Error()
+	cause := msg
+	var te *tts.Error
+	if errors.As(err, &te) {
+		kind = te.Kind.String()
+		if te.Msg != "" {
+			msg = te.Msg
+		}
+		if te.Err != nil {
+			cause = te.Err.Error()
+		} else {
+			cause = msg
+		}
+	}
+	if stage != "stream_abort" && startedBytes == 0 && kind == tts.KindBadRequest.String() {
+		return
+	}
+	s.log.Warn(event,
+		"stage", stage,
+		"status", status,
+		"kind", kind,
+		"msg", truncateLogText(msg),
+		"err", truncateLogText(cause),
+		"req", s.cfg.Synthesizer.RequestKey(rawText, params),
+		"runes", utf8.RuneCountInString(strings.TrimSpace(rawText)),
+		"stream", params.Stream,
+		"format", params.Format,
+		"voice", params.Voice,
+		"rate", params.Rate,
+		"bytes", startedBytes,
+	)
 }

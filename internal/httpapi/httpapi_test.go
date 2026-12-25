@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -72,6 +73,12 @@ type testEnv struct {
 
 func newEnv(t *testing.T, opts ...func(*tts.Config)) *testEnv {
 	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return newEnvWithLogger(t, logger, opts...)
+}
+
+func newEnvWithLogger(t *testing.T, logger *slog.Logger, opts ...func(*tts.Config)) *testEnv {
+	t.Helper()
 	stream := &recorderStreamer{}
 	cfg := tts.Config{
 		DefaultVoice:   "zh-CN-YunxiNeural",
@@ -82,6 +89,7 @@ func newEnv(t *testing.T, opts ...func(*tts.Config)) *testEnv {
 		QueueTimeout:   200 * time.Millisecond,
 		ChunkTimeout:   2 * time.Second,
 		RetryBudget:    100 * time.Millisecond,
+		Logger:         logger,
 	}
 	for _, o := range opts {
 		o(&cfg)
@@ -103,6 +111,7 @@ func newEnv(t *testing.T, opts ...func(*tts.Config)) *testEnv {
 		MaxTextRunes: cfg.MaxTextRunes,
 		Synthesizer:  synth,
 		Voices:       voiceSvc,
+		Logger:       logger,
 	})
 	return &testEnv{handler: h, stream: stream, synth: synth}
 }

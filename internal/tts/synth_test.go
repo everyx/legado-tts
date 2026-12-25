@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,6 +52,7 @@ func testConfig() Config {
 		ChunkTimeout:     2 * time.Second,
 		RetryBudget:      2 * time.Second,
 		retryJitter:      func(d time.Duration) time.Duration { return d },
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }
 

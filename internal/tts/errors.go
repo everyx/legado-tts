@@ -34,3 +34,26 @@ func (e *Error) Error() string {
 func (e *Error) Unwrap() error { return e.Err }
 
 func errBad(msg string) *Error { return &Error{Kind: KindBadRequest, Msg: msg} }
+
+func (k Kind) String() string {
+	switch k {
+	case KindBadRequest:
+		return "bad_request"
+	case KindVoiceUnavailable:
+		return "voice_unavailable"
+	case KindForbidden:
+		return "forbidden"
+	case KindRateLimited:
+		return "rate_limited"
+	case KindTimeout:
+		return "timeout"
+	case KindBusy:
+		return "busy"
+	case KindUpstream:
+		return "upstream"
+	case KindCanceled:
+		return "canceled"
+	default:
+		return "unknown"
+	}
+}
