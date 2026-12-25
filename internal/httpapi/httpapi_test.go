@@ -20,17 +20,22 @@ import (
 var testFrame = []byte{0xFF, 0xF3, 0x64, 0xC4, 0x11, 0x22, 0x33, 0x44}
 
 type recorderStreamer struct {
-	mu       sync.Mutex
-	texts    []string
-	err      error
-	streamFn func(ctx context.Context, text string, p tts.Params, w io.Writer) error
+	mu          sync.Mutex
+	texts       []string
+	err         error
+	streamFn    func(ctx context.Context, text string, p tts.Params, w io.Writer) error
+	streamBufFn func(ctx context.Context, text string, p tts.Params) ([]byte, error)
 }
 
 func (r *recorderStreamer) Stream(ctx context.Context, text string, p tts.Params) ([]byte, error) {
 	r.mu.Lock()
 	r.texts = append(r.texts, text)
 	err := r.err
+	bufFn := r.streamBufFn
 	r.mu.Unlock()
+	if bufFn != nil {
+		return bufFn(ctx, text, p)
+	}
 	if err != nil {
 		return nil, err
 	}

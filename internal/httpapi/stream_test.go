@@ -178,3 +178,70 @@ func TestStreamParamValidation(t *testing.T) {
 		t.Fatalf("status %d ct %q", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
 }
+
+func TestStreamTTSMultiChunkPipelined(t *testing.T) {
+	env := newEnv(t, func(c *tts.Config) {
+		c.ChunkMaxRunes = 20
+		c.ChunkConcurrency = 2
+	})
+	frameA := []byte{0xFF, 0xF3, 0x64, 0xC4, 0x0A, 0x0A, 0x0A, 0x0A}
+	frameB := []byte{0xFF, 0xF3, 0x64, 0xC4, 0x0B, 0x0B, 0x0B, 0x0B}
+	env.stream.streamFn = func(ctx context.Context, text string, p tts.Params, w io.Writer) error {
+		if text != "第一段测试文本用于切分。" {
+			return errors.New("unexpected streamed chunk: " + text)
+		}
+		_, err := w.Write(frameA)
+		return err
+	}
+	env.stream.streamBufFn = func(ctx context.Context, text string, p tts.Params) ([]byte, error) {
+		if text != "第二段测试文本用于切分。" {
+			return nil, errors.New("unexpected prefetched chunk: " + text)
+		}
+		return frameB, nil
+	}
+	body := `{"text":"第一段测试文本用于切分。第二段测试文本用于切分。","stream":1}`
+	resp := doReq(t, env.handler, http.MethodPost, "/tts", "application/json", []byte(body), nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status %d body=%s", resp.StatusCode, b)
+	}
+	if resp.Header.Get("Content-Length") != "" {
+		t.Fatal("streaming response must not set Content-Length")
+	}
+	got, _ := io.ReadAll(resp.Body)
+	want := append(append([]byte{}, frameA...), frameB...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("body mismatch: % x", got)
+	}
+}
+
+func TestStreamTTSFirstChunkErrorReturnsPlainText(t *testing.T) {
+	env := newEnv(t, func(c *tts.Config) {
+		c.ChunkMaxRunes = 20
+		c.ChunkConcurrency = 2
+	})
+	env.stream.streamFn = func(ctx context.Context, text string, p tts.Params, w io.Writer) error {
+		return &tts.Error{Kind: tts.KindBadRequest, Msg: "音色不存在或已下线"}
+	}
+	env.stream.streamBufFn = func(ctx context.Context, text string, p tts.Params) ([]byte, error) {
+		return nil, errors.New("prefetch must not start before first byte")
+	}
+	body := `{"text":"第一段测试文本用于切分。第二段测试文本用于切分。","stream":1}`
+	resp := doReq(t, env.handler, http.MethodPost, "/tts", "application/json", []byte(body), nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != 400 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 400 text/plain, got %d body=%s", resp.StatusCode, b)
+	}
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") {
+		t.Fatalf("content-type %q", resp.Header.Get("Content-Type"))
+	}
+	if resp.Header.Get("Content-Length") == "" {
+		t.Fatal("error response should carry Content-Length")
+	}
+	b, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(b), "音色") {
+		t.Fatalf("unexpected body %q", b)
+	}
+}

@@ -146,6 +146,7 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, text string
 			return
 		}
 		if sr.started {
+			s.log.Warn("stream aborted after response started", "err", err.Error(), "bytes", sr.bytes)
 			panic(http.ErrAbortHandler)
 		}
 		status, msg := mapError(err)
@@ -183,6 +184,7 @@ type streamResponseWriter struct {
 	contentType string
 	rate        string
 	started     bool
+	bytes       int
 	rc          *http.ResponseController
 }
 
@@ -206,6 +208,7 @@ func (s *streamResponseWriter) Write(b []byte) (int, error) {
 	}
 	_ = s.rc.SetWriteDeadline(time.Now().Add(writeDeadline))
 	n, err := s.w.Write(b)
+	s.bytes += n
 	if err == nil {
 		_ = s.rc.Flush()
 	}
