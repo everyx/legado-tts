@@ -207,7 +207,13 @@ func (s *Synthesizer) runChunkAttempts(parent context.Context, budget *retryBudg
 			return ctxError(parent)
 		}
 		if state.attempts >= maxChunkAttempts {
-			return normalizeFinalTimeout(state.localErr)
+			if state.localErr != nil {
+				return normalizeFinalTimeout(state.localErr)
+			}
+			if le := budget.getLastErr(); le != nil {
+				return normalizeFinalTimeout(le)
+			}
+			return &Error{Kind: KindUpstream, Msg: "上游合成失败"}
 		}
 		allowance, ok := budget.allowance(s.cfg.QueueTimeout + s.cfg.ChunkTimeout)
 		if !ok {
@@ -337,7 +343,7 @@ func truncateLogText(in string) string {
 		return s
 	}
 	rs := []rune(s)
-	return string(rs[:maxRunes]) + "…"
+	return string(rs[:maxRunes-1]) + "…"
 }
 
 func errorMessageText(e *Error) string {
@@ -529,4 +535,16 @@ func panicError(r any) error {
 		return e
 	}
 	return errors.New("panic")
+}
+
+// runGuarded 捕获非 flight 直写/直算路径的 panic，转为结构化上游错误。
+func (s *Synthesizer) runGuarded(event, key string, fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			e := &Error{Kind: KindUpstream, Msg: "上游合成失败：内部错误", Err: panicError(r)}
+			s.logger().Warn(event, "req", shortKey(key), "err", errorCauseText(e))
+			err = e
+		}
+	}()
+	return fn()
 }

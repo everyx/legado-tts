@@ -370,39 +370,56 @@ func TestRetryInvalidMP3RetriedInBufferedAndStream(t *testing.T) {
 func TestRetryPrefetchBusyFallbackUsesSameState(t *testing.T) {
 	frame0 := mp3Frame(16)
 	frame1 := mp3Frame(16)
-	var callsMu sync.Mutex
-	var calls []string
+	blockerEntered := make(chan struct{})
+	blockerRelease := make(chan struct{})
+	var prefetchCalls atomic.Int32
 	f := &fakeStreamStreamer{
 		fn: func(ctx context.Context, call int, text string, p Params, w io.Writer) error {
-			callsMu.Lock()
-			calls = append(calls, text)
-			callsMu.Unlock()
-			if _, err := w.Write(frame0[:2]); err != nil {
+			switch text {
+			case "阻塞":
+				close(blockerEntered)
+				<-blockerRelease
+				_, err := w.Write(mp3Frame(12))
 				return err
+			case "段一。":
+				if _, err := w.Write(frame0[:2]); err != nil {
+					return err
+				}
+				time.Sleep(90 * time.Millisecond)
+				_, err := w.Write(frame0[2:])
+				return err
+			default:
+				return errors.New("unexpected streamed chunk: " + text)
 			}
-			time.Sleep(80 * time.Millisecond)
-			_, err := w.Write(frame0[2:])
-			return err
 		},
 		streamFn: func(ctx context.Context, text string, p Params) ([]byte, error) {
-			callsMu.Lock()
-			calls = append(calls, text)
-			callsMu.Unlock()
+			prefetchCalls.Add(1)
+			if text != "段二。" {
+				return nil, errors.New("unexpected prefetched chunk: " + text)
+			}
 			return frame1, nil
 		},
 	}
 	cfg := testConfig()
 	cfg.ChunkMaxRunes = 3
 	cfg.ChunkConcurrency = 2
-	cfg.MaxConcurrency = 1
+	cfg.MaxConcurrency = 2
 	cfg.QueueTimeout = 35 * time.Millisecond
 	cfg.ChunkTimeout = 2 * time.Second
 	cfg.RetryBudget = 2 * time.Second
 	s := New(cfg, f)
 	p := mustParams(t)
 	p.Stream = true
+
+	// 占住 1 个全局名额；段一占第 2 个名额，使段二预取在 QueueTimeout 内抢不到名额 → Busy(false)
+	blockerDone := make(chan error, 1)
+	go func() {
+		_, err := s.SynthesizeStream(context.Background(), "阻塞", p, &notifyWriter{})
+		blockerDone <- err
+	}()
+	<-blockerEntered
+
 	var out bytes.Buffer
-	start := time.Now()
 	res, err := s.SynthesizeStream(context.Background(), "段一。段二。", p, &out)
 	if err != nil {
 		t.Fatal(err)
@@ -410,12 +427,56 @@ func TestRetryPrefetchBusyFallbackUsesSameState(t *testing.T) {
 	if res.Chunks != 2 || !bytes.Equal(out.Bytes(), append(append([]byte{}, frame0...), frame1...)) {
 		t.Fatalf("unexpected output chunks=%d len=%d", res.Chunks, out.Len())
 	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("fallback took too long: %v", d)
+	if prefetchCalls.Load() != 1 {
+		t.Fatalf("prefetch/fallback upstream calls=%d, want 1 (fallback only)", prefetchCalls.Load())
 	}
-	// 段一流式 1 次；段二预取在 QueueTimeout 内抢不到名额（不调用上游），主循环用同一 state 兜底成功 1 次
-	if len(calls) != 2 || calls[0] != "段一。" || calls[1] != "段二。" {
-		t.Fatalf("unexpected calls: %q", calls)
+	close(blockerRelease)
+	if err := <-blockerDone; err != nil {
+		t.Fatalf("blocker request failed: %v", err)
+	}
+}
+
+func TestRetryParallelPrefetchFailuresBounded(t *testing.T) {
+	frame := mp3Frame(12)
+	var chunk0Calls, prefetchCalls atomic.Int32
+	f := &fakeStreamStreamer{
+		fn: func(ctx context.Context, call int, text string, p Params, w io.Writer) error {
+			if text != "段一。" {
+				return errors.New("unexpected streamed chunk: " + text)
+			}
+			if chunk0Calls.Add(1) == 1 {
+				return &Error{Kind: KindUpstream, Msg: "reset"}
+			}
+			_, err := w.Write(frame)
+			return err
+		},
+		streamFn: func(ctx context.Context, text string, p Params) ([]byte, error) {
+			prefetchCalls.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	cfg := testConfig()
+	cfg.ChunkMaxRunes = 3
+	cfg.ChunkConcurrency = 3
+	cfg.MaxConcurrency = 3
+	cfg.QueueTimeout = 20 * time.Millisecond
+	cfg.ChunkTimeout = 200 * time.Millisecond
+	cfg.RetryBudget = 380 * time.Millisecond
+	s := New(cfg, f)
+	p := mustParams(t)
+	p.Stream = true
+	start := time.Now()
+	_, err := s.SynthesizeStream(context.Background(), "段一。段二。段三。", p, &notifyWriter{})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if elapsed < 300*time.Millisecond || elapsed > 2*cfg.RetryBudget {
+		t.Fatalf("parallel budget bound not exercised properly: elapsed=%v budget=%v", elapsed, cfg.RetryBudget)
+	}
+	if prefetchCalls.Load() != 2 {
+		t.Fatalf("prefetch upstream calls=%d, want 2", prefetchCalls.Load())
 	}
 }
 
@@ -432,5 +493,51 @@ func TestRetryParentCancelNotBlockedByBudget(t *testing.T) {
 	var e *Error
 	if !errors.As(err, &e) || e.Kind != KindTimeout || e.Msg != "请求已超时" {
 		t.Fatalf("expected parent timeout, got %v", err)
+	}
+}
+
+func TestRetryBudgetGateSharedLastErr(t *testing.T) {
+	shared := &Error{Kind: KindUpstream, Msg: "old"}
+	b := &retryBudget{remaining: 0, lastErr: shared}
+	err := (&Synthesizer{}).runChunkAttempts(context.Background(), b, &chunkRetryState{}, true, chunkLogMeta{}, func(parent, attemptCtx context.Context, allowance time.Duration) (bool, bool, *Error) {
+		t.Fatal("should not attempt")
+		return false, false, nil
+	})
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindUpstream || e.Msg != "old" {
+		t.Fatalf("expected shared lastErr, got %v", err)
+	}
+}
+
+func TestRetryAttemptsCapAcrossHelperInvocations(t *testing.T) {
+	var calls atomic.Int32
+	s := New(testConfig(), &fakeStreamer{})
+	state := &chunkRetryState{attempts: 7}
+	err := s.runChunkAttempts(context.Background(), s.newRetryBudget(), state, true, chunkLogMeta{}, func(parent, attemptCtx context.Context, allowance time.Duration) (bool, bool, *Error) {
+		calls.Add(1)
+		return false, false, &Error{Kind: KindUpstream, Msg: "reset"}
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d want exactly 1 (8th attempt)", calls.Load())
+	}
+	if state.attempts != 8 {
+		t.Fatalf("attempts=%d want 8", state.attempts)
+	}
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindUpstream {
+		t.Fatalf("expected upstream, got %v", err)
+	}
+}
+
+func TestRetryAttemptsGateWithoutLocalErrReturnsError(t *testing.T) {
+	s := New(testConfig(), &fakeStreamer{})
+	state := &chunkRetryState{attempts: maxChunkAttempts}
+	err := s.runChunkAttempts(context.Background(), s.newRetryBudget(), state, true, chunkLogMeta{}, func(parent, attemptCtx context.Context, allowance time.Duration) (bool, bool, *Error) {
+		t.Fatal("attempt must not start")
+		return false, false, nil
+	})
+	var e *Error
+	if err == nil || !errors.As(err, &e) || e.Kind != KindUpstream {
+		t.Fatalf("expected synthetic upstream error, got %v", err)
 	}
 }

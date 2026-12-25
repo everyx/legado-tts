@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,6 +21,7 @@ type diskCache struct {
 	maxBytes int64
 	mu       sync.Mutex
 	size     int64
+	seq      atomic.Uint64
 }
 
 // NewDiskCache 创建磁盘 LRU 缓存；dir 不存在时自动创建。
@@ -65,7 +68,7 @@ func (c *diskCache) Put(key string, data []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	tmp := c.path(key) + ".tmp"
+	tmp := c.path(key) + "." + strconv.FormatUint(c.seq.Add(1), 10) + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return
 	}

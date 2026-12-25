@@ -24,6 +24,7 @@ type recorderStreamer struct {
 	mu          sync.Mutex
 	texts       []string
 	err         error
+	streamCalls int
 	streamFn    func(ctx context.Context, text string, p tts.Params, w io.Writer) error
 	streamBufFn func(ctx context.Context, text string, p tts.Params) ([]byte, error)
 }
@@ -46,6 +47,7 @@ func (r *recorderStreamer) Stream(ctx context.Context, text string, p tts.Params
 func (r *recorderStreamer) StreamTo(ctx context.Context, text string, p tts.Params, w io.Writer) error {
 	r.mu.Lock()
 	r.texts = append(r.texts, text)
+	r.streamCalls++
 	fn := r.streamFn
 	err := r.err
 	r.mu.Unlock()
@@ -63,6 +65,12 @@ func (r *recorderStreamer) Texts() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.texts...)
+}
+
+func (r *recorderStreamer) StreamCalls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.streamCalls
 }
 
 type testEnv struct {
@@ -382,7 +390,7 @@ func TestHealthz(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"voicesCached", "inflight", "queued"} {
+	for _, k := range []string{"voicesCached", "inflight", "queued", "flights", "waiters"} {
 		if _, ok := m[k]; !ok {
 			t.Fatalf("missing key %q in %v", k, m)
 		}
