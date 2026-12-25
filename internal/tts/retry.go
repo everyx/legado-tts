@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -198,6 +201,7 @@ func (s *Synthesizer) runChunkAttempts(parent context.Context, budget *retryBudg
 	if state == nil {
 		state = &chunkRetryState{}
 	}
+	started := time.Now()
 	for {
 		if parent.Err() != nil {
 			return ctxError(parent)
@@ -216,10 +220,10 @@ func (s *Synthesizer) runChunkAttempts(parent context.Context, budget *retryBudg
 			return &Error{Kind: KindTimeout, Msg: "重试预算耗尽"}
 		}
 		attemptCtx, cancel := context.WithTimeout(parent, allowance)
-		start := time.Now()
+		attemptStart := time.Now()
 		state.attempts++
 		emitted, truncated, e := fn(parent, attemptCtx, allowance)
-		elapsed := time.Since(start)
+		elapsed := time.Since(attemptStart)
 		cancel()
 		if elapsed < 0 {
 			elapsed = 0
@@ -228,28 +232,43 @@ func (s *Synthesizer) runChunkAttempts(parent context.Context, budget *retryBudg
 			elapsed = allowance
 		}
 		if e == nil {
+			if state.attempts > 1 {
+				s.logger().Info("chunk retry recovered",
+					"req", meta.key,
+					"chunk", meta.chunk,
+					"attempts", state.attempts,
+					"elapsed_ms", time.Since(started).Milliseconds(),
+				)
+			}
 			return nil
 		}
 		if parent.Err() != nil {
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, true, false)
 			return ctxError(parent)
 		}
-		if e.Kind == KindCanceled {
+		if e.Kind == KindCanceled || e.Kind == KindBadRequest {
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, true, false)
 			return e
 		}
-		if e.Kind == KindBadRequest || e.Kind == KindVoiceUnavailable {
+		if e.Kind == KindVoiceUnavailable {
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 			return e
 		}
 		if emitted {
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 			return e
 		}
 		budget.charge(elapsed)
+		if e.Kind == KindBusy && !retryBusy {
+			state.localErr = e
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, true, true)
+			return e
+		}
 		if e.Kind == KindBusy {
 			state.localErr = e
-			if !retryBusy {
-				return e
-			}
 			budget.recordErr(e)
 		} else if truncated {
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 			if state.localErr != nil {
 				return normalizeFinalTimeout(state.localErr)
 			}
@@ -262,24 +281,108 @@ func (s *Synthesizer) runChunkAttempts(parent context.Context, budget *retryBudg
 			budget.recordErr(e)
 		}
 		if state.attempts >= maxChunkAttempts {
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 			return normalizeFinalTimeout(state.localErr)
 		}
 		if e.Kind == KindForbidden {
 			if state.forbiddenRetried {
+				s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 				return normalizeFinalTimeout(e)
 			}
 			state.forbiddenRetried = true
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 			continue
 		}
 		delay := s.retryDelay(state.attempts, e.Kind)
 		if delay > 0 {
 			if !budget.takeDelay(delay) {
+				s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 				return normalizeFinalTimeout(state.localErr)
 			}
+			s.logAttempt(meta, state.attempts, e, elapsed, delay, false, false)
 			if serr := sleepContext(parent, delay); serr != nil {
 				return serr
 			}
+		} else {
+			s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 		}
+	}
+}
+
+func (s *Synthesizer) logger() *slog.Logger {
+	if s.log != nil {
+		return s.log
+	}
+	return slog.Default()
+}
+
+// truncateLogText 单行化并按 rune 截断到 400 以内，避免日志泄漏/刷屏。
+func truncateLogText(in string) string {
+	if in == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(in))
+	for _, r := range in {
+		switch r {
+		case '\r', '\n', '\t':
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	const maxRunes = 400
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	rs := []rune(s)
+	return string(rs[:maxRunes]) + "…"
+}
+
+func errorMessageText(e *Error) string {
+	if e == nil {
+		return ""
+	}
+	if e.Msg != "" {
+		return truncateLogText(e.Msg)
+	}
+	return truncateLogText(e.Error())
+}
+
+func errorCauseText(e *Error) string {
+	if e == nil {
+		return ""
+	}
+	if e.Err != nil {
+		return truncateLogText(e.Err.Error())
+	}
+	return errorMessageText(e)
+}
+
+func (s *Synthesizer) logAttempt(meta chunkLogMeta, attempt int, e *Error, elapsed, retryIn time.Duration, debug, prefetchBusy bool) {
+	attrs := []any{
+		"req", meta.key,
+		"chunk", meta.chunk,
+		"attempt", attempt,
+		"kind", e.Kind.String(),
+		"msg", errorMessageText(e),
+		"err", errorCauseText(e),
+		"elapsed_ms", elapsed.Milliseconds(),
+		"retry_in_ms", retryIn.Milliseconds(),
+		"runes", meta.runes,
+		"stream", meta.stream,
+		"format", meta.format,
+		"voice", meta.voice,
+		"rate", meta.rate,
+	}
+	switch {
+	case prefetchBusy:
+		s.logger().Debug("prefetch busy, fallback to main loop", attrs...)
+	case debug:
+		s.logger().Debug("chunk attempt failed", attrs...)
+	default:
+		s.logger().Warn("chunk attempt failed", attrs...)
 	}
 }
 
