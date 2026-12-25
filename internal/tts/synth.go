@@ -16,13 +16,7 @@ import (
 	"unicode/utf8"
 )
 
-const (
-	cacheSchema = "1"
-
-	defaultMaxAttempts = 3
-	backoffFirst       = 300 * time.Millisecond
-	backoffSecond      = 1 * time.Second
-)
+const cacheSchema = "1"
 
 // Config 是合成器配置。
 type Config struct {
@@ -34,8 +28,11 @@ type Config struct {
 	ChunkConcurrency int
 	QueueTimeout     time.Duration
 	ChunkTimeout     time.Duration
+	RetryBudget      time.Duration
 	Cache            Cache
 	Logger           *slog.Logger
+
+	retryJitter func(time.Duration) time.Duration // 测试可注入确定性 jitter
 }
 
 // Result 是一次合成请求的产物。
@@ -83,6 +80,9 @@ func New(cfg Config, streamer Streamer) *Synthesizer {
 	if cfg.ChunkConcurrency < 1 {
 		cfg.ChunkConcurrency = 2
 	}
+	if cfg.RetryBudget <= 0 {
+		cfg.RetryBudget = defaultRetryBudget
+	}
 	return &Synthesizer{
 		cfg:      cfg,
 		streamer: streamer,
@@ -100,6 +100,33 @@ type prepared struct {
 	chunks  []string
 	cleaned string
 	key     string
+	runes   int
+}
+
+func shortKey(key string) string {
+	if len(key) > 12 {
+		return key[:12]
+	}
+	return key
+}
+
+// RequestKey 返回用于日志关联的短请求键（与实际缓存 key 同源）。
+func (s *Synthesizer) RequestKey(text string, p Params) string {
+	text = strings.TrimSpace(text)
+	cleaned := CleanText(text)
+	return shortKey(cacheKey(p, s.cfg.ChunkBytes, s.cfg.ChunkMaxRunes, cleaned))
+}
+
+func (s *Synthesizer) chunkMeta(prep prepared, p Params, idx int) chunkLogMeta {
+	return chunkLogMeta{
+		key:    shortKey(prep.key),
+		chunk:  idx,
+		runes:  prep.runes,
+		stream: p.Stream,
+		voice:  p.Voice,
+		rate:   p.Rate,
+		format: p.Format,
+	}
 }
 
 func (s *Synthesizer) prepare(text string, p Params) (prepared, error) {
@@ -107,8 +134,9 @@ func (s *Synthesizer) prepare(text string, p Params) (prepared, error) {
 	if text == "" {
 		return prepared{}, errBad("text 不能为空")
 	}
-	if n := utf8.RuneCountInString(text); n > s.cfg.MaxTextRunes {
-		return prepared{}, &Error{Kind: KindBadRequest, Msg: "文本过长：" + strconv.Itoa(n) + " 字超过上限 " + strconv.Itoa(s.cfg.MaxTextRunes)}
+	runes := utf8.RuneCountInString(text)
+	if runes > s.cfg.MaxTextRunes {
+		return prepared{}, &Error{Kind: KindBadRequest, Msg: "文本过长：" + strconv.Itoa(runes) + " 字超过上限 " + strconv.Itoa(s.cfg.MaxTextRunes)}
 	}
 	cleaned := CleanText(text)
 	if cleaned == "" {
@@ -121,10 +149,8 @@ func (s *Synthesizer) prepare(text string, p Params) (prepared, error) {
 	if p.Format == FormatWebM && len(chunks) > 1 {
 		return prepared{}, errBad("webm 不支持长文本（会产生多段无法拼接），请用 mp3 或缩短文本")
 	}
-	prep := prepared{chunks: chunks, cleaned: cleaned}
-	if s.cfg.Cache != nil {
-		prep.key = cacheKey(p, s.cfg.ChunkBytes, s.cfg.ChunkMaxRunes, cleaned)
-	}
+	prep := prepared{chunks: chunks, cleaned: cleaned, runes: runes}
+	prep.key = cacheKey(p, s.cfg.ChunkBytes, s.cfg.ChunkMaxRunes, cleaned)
 	return prep, nil
 }
 
@@ -143,8 +169,10 @@ func (s *Synthesizer) Synthesize(ctx context.Context, text string, p Params) (Re
 
 	isMP3 := p.Format != FormatWebM
 	audio := make([]byte, 0, 32*1024)
+	budget := s.newRetryBudget()
 	for i, chunk := range prep.chunks {
-		data, err := s.synthOne(ctx, chunk, p, isMP3, true)
+		state := &chunkRetryState{}
+		data, err := s.synthOne(ctx, chunk, p, isMP3, true, budget, state, s.chunkMeta(prep, p, i))
 		if err != nil {
 			return Result{}, err
 		}
@@ -158,23 +186,21 @@ func (s *Synthesizer) Synthesize(ctx context.Context, text string, p Params) (Re
 	return Result{Audio: audio, ContentType: p.ContentType(), EffectiveRate: p.Rate, Chunks: len(prep.chunks)}, nil
 }
 
-// synthOne 合成并校验单段（整段缓冲）。retryBusy=false 时等并发名额超时（KindBusy）不重试，
-// 用于流式预取/主循环兜底：把名额等待交给调用方，避免在已开始的流里叠加多轮 QueueTimeout。
-func (s *Synthesizer) synthOne(ctx context.Context, chunk string, p Params, isMP3, retryBusy bool) ([]byte, error) {
-	data, err := s.synthChunkWithRetry(ctx, EscapeSSML(chunk), p, retryBusy)
+// synthOne 合成并校验单段（整段缓冲）。
+func (s *Synthesizer) synthOne(ctx context.Context, chunk string, p Params, isMP3, retryBusy bool, budget *retryBudget, state *chunkRetryState, meta chunkLogMeta) ([]byte, error) {
+	ssml := EscapeSSML(chunk)
+	var out []byte
+	err := s.runChunkAttempts(ctx, budget, state, retryBusy, meta, func(parent, attemptCtx context.Context, allowance time.Duration) (bool, bool, *Error) {
+		_, truncated, data, e := s.bufferedAttempt(parent, attemptCtx, ssml, p, isMP3)
+		if e == nil {
+			out = data
+		}
+		return false, truncated, e
+	})
 	if err != nil {
 		return nil, err
 	}
-	if isMP3 {
-		data, err = PrepareChunk(data)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if len(data) == 0 {
-		return nil, &Error{Kind: KindUpstream, Msg: "上游返回空音频"}
-	}
-	return data, nil
+	return out, nil
 }
 
 // SynthesizeStream 边合成边把音频写入 w。
@@ -200,6 +226,7 @@ func (s *Synthesizer) SynthesizeStream(ctx context.Context, text string, p Param
 		dst = io.MultiWriter(w, byteSink{&full})
 	}
 	isMP3 := p.Format != FormatWebM
+	budget := s.newRetryBudget()
 	// 流式时第 1 段占 1 个全局名额，预取 worker 数 = min(ChunkConcurrency-1, MaxConcurrency-1)
 	streamWorkers := s.cfg.ChunkConcurrency - 1
 	if streamWorkers > s.cfg.MaxConcurrency-1 {
@@ -207,13 +234,14 @@ func (s *Synthesizer) SynthesizeStream(ctx context.Context, text string, p Param
 	}
 	if len(prep.chunks) == 1 || streamWorkers < 1 {
 		for i, chunk := range prep.chunks {
-			if err := s.streamChunk(ctx, EscapeSSML(chunk), p, dst, isMP3); err != nil {
+			state := &chunkRetryState{}
+			if err := s.streamChunk(ctx, EscapeSSML(chunk), p, dst, isMP3, budget, state, s.chunkMeta(prep, p, i)); err != nil {
 				return StreamResult{}, err
 			}
 			s.log.Debug("chunk streamed", "index", i)
 		}
 	} else {
-		if err := s.streamChunksPipelined(ctx, prep.chunks, p, dst, isMP3, streamWorkers); err != nil {
+		if err := s.streamChunksPipelined(ctx, prep, p, dst, isMP3, streamWorkers, budget); err != nil {
 			return StreamResult{}, err
 		}
 	}
@@ -227,14 +255,16 @@ func (s *Synthesizer) SynthesizeStream(ctx context.Context, text string, p Param
 // 保证第 1 段先拿到全局并发名额。预取按索引顺序投放（feeder 先取窗口令牌再启动该段 goroutine），
 // 窗口大小 = workers（主循环消费完第 i 段后归还令牌），既避免提前合成整段，也保证不会乱序自锁。
 // 任一段失败会取消其余在途段并优先返回真实错误。
-func (s *Synthesizer) streamChunksPipelined(ctx context.Context, chunks []string, p Params, dst io.Writer, isMP3 bool, workers int) error {
+func (s *Synthesizer) streamChunksPipelined(ctx context.Context, prep prepared, p Params, dst io.Writer, isMP3 bool, workers int, budget *retryBudget) error {
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	chunks := prep.chunks
 	n := len(chunks)
 	type chunkResult struct {
-		data []byte
-		err  error
+		data  []byte
+		err   error
+		state *chunkRetryState
 	}
 	resCh := make([]chan chunkResult, n)
 	for i := 1; i < n; i++ {
@@ -286,21 +316,32 @@ func (s *Synthesizer) streamChunksPipelined(ctx context.Context, chunks []string
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				data, err := s.synthOne(pctx, chunks[idx], p, isMP3, false)
-				if err != nil {
-					// KindBusy 是预取等名额超时，不视为致命错误：主循环会改为同步重试该段
-					if !isCanceledError(err) && !isBusyError(err) {
-						recordErr(err)
-						cancel()
+				state := &chunkRetryState{}
+				meta := s.chunkMeta(prep, p, idx)
+				var data []byte
+				var err error
+				defer func() {
+					if r := recover(); r != nil {
+						err = &Error{Kind: KindUpstream, Msg: "上游合成失败：内部错误", Err: panicError(r)}
+						data = nil
 					}
-				}
-				resCh[idx] <- chunkResult{data: data, err: err}
+					if err != nil {
+						// KindBusy 是预取等名额超时，不视为致命错误：主循环会改为同步重试该段
+						if !isCanceledError(err) && !isBusyError(err) {
+							recordErr(err)
+							cancel()
+						}
+					}
+					resCh[idx] <- chunkResult{data: data, err: err, state: state}
+				}()
+				data, err = s.synthOne(pctx, chunks[idx], p, isMP3, false, budget, state, meta)
 			}()
 		}
 	}()
 
 	chunk0Out := &firstWriteSignal{w: dst, ch: firstByte}
-	streamErr := s.streamChunk(pctx, EscapeSSML(chunks[0]), p, chunk0Out, isMP3)
+	state0 := &chunkRetryState{}
+	streamErr := s.streamChunk(pctx, EscapeSSML(chunks[0]), p, chunk0Out, isMP3, budget, state0, s.chunkMeta(prep, p, 0))
 	if streamErr != nil {
 		cancel()
 		wg.Wait()
@@ -326,8 +367,12 @@ func (s *Synthesizer) streamChunksPipelined(ctx context.Context, chunks []string
 					}
 					return &Error{Kind: KindCanceled, Msg: "请求已取消", Err: pctx.Err()}
 				}
-				// 预取等名额超时：此时第 1 段已结束，改为同步合成该段（不重复等名额）
-				data, err := s.synthOne(pctx, chunks[i], p, isMP3, false)
+				// 预取等名额超时：此时第 1 段已结束，用同一预算/计数兜底重试该段
+				fallbackState := r.state
+				if fallbackState == nil {
+					fallbackState = &chunkRetryState{}
+				}
+				data, err := s.synthOne(pctx, chunks[i], p, isMP3, true, budget, fallbackState, s.chunkMeta(prep, p, i))
 				if err != nil {
 					cancel()
 					wg.Wait()
@@ -338,7 +383,7 @@ func (s *Synthesizer) streamChunksPipelined(ctx context.Context, chunks []string
 					}
 					return err
 				}
-				r = chunkResult{data: data}
+				r = chunkResult{data: data, state: fallbackState}
 			} else {
 				cancel()
 				wg.Wait()
@@ -397,118 +442,13 @@ func isBusyError(err error) bool {
 	return errors.As(err, &e) && e.Kind == KindBusy
 }
 
-func (s *Synthesizer) synthChunk(ctx context.Context, ssmlText string, p Params) ([]byte, error) {
-	return s.synthChunkWithRetry(ctx, ssmlText, p, true)
+func (s *Synthesizer) streamChunk(ctx context.Context, ssmlText string, p Params, out io.Writer, isMP3 bool, budget *retryBudget, state *chunkRetryState, meta chunkLogMeta) error {
+	return s.runChunkAttempts(ctx, budget, state, true, meta, func(parent, attemptCtx context.Context, allowance time.Duration) (bool, bool, *Error) {
+		return s.streamingAttempt(parent, attemptCtx, ssmlText, p, out, isMP3)
+	})
 }
 
-func (s *Synthesizer) synthChunkWithRetry(ctx context.Context, ssmlText string, p Params, retryBusy bool) ([]byte, error) {
-	var lastErr *Error
-	attempts := 0
-	forbiddenRetried := false
-	for attempts < defaultMaxAttempts {
-		attempts++
-		data, err := s.streamOnce(ctx, ssmlText, p)
-		if err == nil {
-			return data, nil
-		}
-		e := toError(err, ctx)
-		if e.Kind == KindCanceled {
-			return nil, e
-		}
-		if e.Kind == KindBadRequest || e.Kind == KindVoiceUnavailable {
-			return nil, e
-		}
-		if e.Kind == KindBusy && !retryBusy {
-			return nil, e
-		}
-		if e.Kind == KindForbidden {
-			if forbiddenRetried || attempts >= defaultMaxAttempts {
-				return nil, e
-			}
-			forbiddenRetried = true
-			continue
-		}
-		lastErr = e
-		if attempts >= defaultMaxAttempts {
-			break
-		}
-		if err := s.backoff(ctx, attempts); err != nil {
-			return nil, err
-		}
-	}
-	if lastErr == nil {
-		lastErr = &Error{Kind: KindUpstream, Msg: "上游合成失败"}
-	}
-	if lastErr.Kind == KindTimeout {
-		return nil, &Error{Kind: KindTimeout, Msg: "上游合成超时", Err: lastErr.Err}
-	}
-	return nil, lastErr
-}
-
-func (s *Synthesizer) streamChunk(ctx context.Context, ssmlText string, p Params, out io.Writer, isMP3 bool) error {
-	var lastErr *Error
-	attempts := 0
-	forbiddenRetried := false
-	for attempts < defaultMaxAttempts {
-		attempts++
-		emitted, err := s.streamOnceTo(ctx, ssmlText, p, out, isMP3)
-		if err == nil {
-			return nil
-		}
-		e := toError(err, ctx)
-		if e.Kind == KindCanceled {
-			return e
-		}
-		if emitted {
-			// 本段已有字节写给客户端，重试会造成重复/错乱，直接失败
-			return e
-		}
-		if e.Kind == KindBadRequest || e.Kind == KindVoiceUnavailable {
-			return e
-		}
-		if e.Kind == KindForbidden {
-			if forbiddenRetried || attempts >= defaultMaxAttempts {
-				return e
-			}
-			forbiddenRetried = true
-			continue
-		}
-		lastErr = e
-		if attempts >= defaultMaxAttempts {
-			break
-		}
-		if err := s.backoff(ctx, attempts); err != nil {
-			return err
-		}
-	}
-	if lastErr == nil {
-		lastErr = &Error{Kind: KindUpstream, Msg: "上游合成失败"}
-	}
-	if lastErr.Kind == KindTimeout {
-		return &Error{Kind: KindTimeout, Msg: "上游合成超时", Err: lastErr.Err}
-	}
-	return lastErr
-}
-
-func (s *Synthesizer) backoff(ctx context.Context, attempts int) error {
-	wait := backoffFirst
-	if attempts == 2 {
-		wait = backoffSecond
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return &Error{Kind: KindCanceled, Msg: "请求已取消", Err: ctx.Err()}
-		}
-		return &Error{Kind: KindTimeout, Msg: "请求已超时", Err: ctx.Err()}
-	case <-timer.C:
-		return nil
-	}
-}
-
-func (s *Synthesizer) acquire(ctx context.Context) error {
+func (s *Synthesizer) acquire(parent, attemptCtx context.Context) error {
 	s.queued.Add(1)
 	timer := time.NewTimer(s.cfg.QueueTimeout)
 	defer timer.Stop()
@@ -516,28 +456,19 @@ func (s *Synthesizer) acquire(ctx context.Context) error {
 	case s.gate <- struct{}{}:
 		s.queued.Add(-1)
 		return nil
-	case <-ctx.Done():
+	case <-parent.Done():
 		s.queued.Add(-1)
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return &Error{Kind: KindCanceled, Msg: "请求已取消", Err: ctx.Err()}
+		return ctxError(parent)
+	case <-attemptCtx.Done():
+		s.queued.Add(-1)
+		if parent.Err() != nil {
+			return ctxError(parent)
 		}
-		return &Error{Kind: KindTimeout, Msg: "请求已超时", Err: ctx.Err()}
+		return &Error{Kind: KindBusy, Msg: "服务繁忙：等待并发名额超时，请稍后再试"}
 	case <-timer.C:
 		s.queued.Add(-1)
 		return &Error{Kind: KindBusy, Msg: "服务繁忙：等待并发名额超时，请稍后再试"}
 	}
-}
-
-// streamOnce 走一次上游调用：等并发名额 → 单段超时控制 → 调 Streamer（整段返回）。
-func (s *Synthesizer) streamOnce(ctx context.Context, ssmlText string, p Params) ([]byte, error) {
-	if err := s.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer func() { <-s.gate }()
-
-	chunkCtx, cancel := context.WithTimeout(ctx, s.cfg.ChunkTimeout)
-	defer cancel()
-	return s.streamer.Stream(chunkCtx, ssmlText, p)
 }
 
 type writerFunc func([]byte) error
@@ -547,88 +478,6 @@ func (f writerFunc) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
-}
-
-// streamOnceTo 走一次流式上游调用：边收帧边校验前缀并写入 out。
-// 返回的 emitted 表示本次尝试是否已向 out 写出过音频字节。
-func (s *Synthesizer) streamOnceTo(ctx context.Context, ssmlText string, p Params, out io.Writer, isMP3 bool) (emitted bool, err error) {
-	if err := s.acquire(ctx); err != nil {
-		return false, err
-	}
-	defer func() { <-s.gate }()
-
-	chunkCtx, cancel := context.WithTimeout(ctx, s.cfg.ChunkTimeout)
-	defer cancel()
-
-	ss, ok := s.streamer.(StreamingStreamer)
-	if !ok {
-		data, err := s.streamer.Stream(chunkCtx, ssmlText, p)
-		if err != nil {
-			return false, err
-		}
-		if isMP3 {
-			data, err = PrepareChunk(data)
-			if err != nil {
-				return false, err
-			}
-		}
-		if len(data) == 0 {
-			return false, &Error{Kind: KindUpstream, Msg: "上游返回空音频"}
-		}
-		if err := writeAll(out, data); err != nil {
-			return false, normalizeWriteError(ctx, err)
-		}
-		return true, nil
-	}
-
-	em := &chunkEmitter{isMP3: isMP3, out: out}
-	frames := make(chan []byte)
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- ss.StreamTo(chunkCtx, ssmlText, p, writerFunc(func(b []byte) error {
-			select {
-			case frames <- b:
-				return nil
-			case <-chunkCtx.Done():
-				return chunkCtx.Err()
-			}
-		}))
-	}()
-
-	var upErr error
-loop:
-	for {
-		select {
-		case b := <-frames:
-			if ferr := em.feed(b); ferr != nil {
-				upErr = ferr
-				cancel()
-				break loop
-			}
-		case uerr := <-errCh:
-			upErr = uerr
-			break loop
-		case <-chunkCtx.Done():
-			upErr = <-errCh
-			break loop
-		}
-	}
-
-	if upErr != nil {
-		if em.writeErr != nil {
-			return em.started, normalizeWriteError(ctx, em.writeErr)
-		}
-		e := toError(upErr, ctx)
-		// 来自本地校验/写出阶段的错误（非上游 transport 错误）直接保留
-		if em.localErr != nil {
-			return em.started, em.localErr
-		}
-		return em.started, e
-	}
-	if ferr := em.finish(); ferr != nil {
-		return em.started, ferr
-	}
-	return em.started, nil
 }
 
 func toError(err error, ctx context.Context) *Error {
