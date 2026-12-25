@@ -21,21 +21,22 @@ import (
 var version = "dev"
 
 type config struct {
-	ListenAddr     string
-	DefaultVoice   string
-	Proxy          string
-	MaxTextRunes   int
-	ChunkBytes     int
-	ChunkMaxRunes  int
-	MaxConcurrency int
-	QueueTimeout   time.Duration
-	ChunkTimeout   time.Duration
-	DialTimeout    time.Duration
-	VoiceCacheTTL  time.Duration
-	CacheDir       string
-	CacheMaxMB     int
-	AuthToken      string
-	ShowVersion    bool
+	ListenAddr       string
+	DefaultVoice     string
+	Proxy            string
+	MaxTextRunes     int
+	ChunkBytes       int
+	ChunkMaxRunes    int
+	MaxConcurrency   int
+	ChunkConcurrency int
+	QueueTimeout     time.Duration
+	ChunkTimeout     time.Duration
+	DialTimeout      time.Duration
+	VoiceCacheTTL    time.Duration
+	CacheDir         string
+	CacheMaxMB       int
+	AuthToken        string
+	ShowVersion      bool
 }
 
 func envStr(key, def string) string {
@@ -70,8 +71,9 @@ func parseConfig() (config, error) {
 	flag.StringVar(&cfg.Proxy, "proxy", envStr("PROXY", ""), "访问 Edge 接口的代理 URL")
 	flag.IntVar(&cfg.MaxTextRunes, "max-text-runes", envInt("MAX_TEXT_RUNES", 8000), "单次请求文本上限（rune）")
 	flag.IntVar(&cfg.ChunkBytes, "chunk-bytes", envInt("CHUNK_BYTES", 4096), "每段转义后字节上限")
-	flag.IntVar(&cfg.ChunkMaxRunes, "chunk-max-runes", envInt("CHUNK_MAX_RUNES", 1500), "每段原始 rune 数上限")
+	flag.IntVar(&cfg.ChunkMaxRunes, "chunk-max-runes", envInt("CHUNK_MAX_RUNES", 500), "每段原始 rune 数上限")
 	flag.IntVar(&cfg.MaxConcurrency, "max-concurrency", envInt("MAX_CONCURRENCY", 4), "全局上游并发上限")
+	flag.IntVar(&cfg.ChunkConcurrency, "chunk-concurrency", envInt("CHUNK_CONCURRENCY", 2), "流式预取的 worker 数上限（预取 worker = 值-1；1 表示关闭预取）")
 	flag.DurationVar(&cfg.QueueTimeout, "queue-timeout", envDur("QUEUE_TIMEOUT", 30*time.Second), "等待并发名额的超时")
 	flag.DurationVar(&cfg.ChunkTimeout, "chunk-timeout", envDur("CHUNK_TIMEOUT", 30*time.Second), "单段合成超时")
 	flag.DurationVar(&cfg.DialTimeout, "dial-timeout", envDur("DIAL_TIMEOUT", 20*time.Second), "上游建连超时")
@@ -93,6 +95,9 @@ func parseConfig() (config, error) {
 	}
 	if cfg.MaxConcurrency < 1 {
 		return cfg, errors.New("max-concurrency 必须 ≥ 1")
+	}
+	if cfg.ChunkConcurrency < 1 {
+		return cfg, errors.New("chunk-concurrency 必须 ≥ 1")
 	}
 	if cfg.QueueTimeout <= 0 || cfg.ChunkTimeout <= 0 || cfg.DialTimeout <= 0 || cfg.VoiceCacheTTL <= 0 {
 		return cfg, errors.New("超时与 TTL 配置必须为正")
@@ -132,15 +137,16 @@ func run() error {
 
 	streamer := &tts.EdgeStreamer{Proxy: cfg.Proxy, DialTimeout: cfg.DialTimeout, MaxIdle: cfg.MaxConcurrency}
 	synth := tts.New(tts.Config{
-		DefaultVoice:   cfg.DefaultVoice,
-		MaxTextRunes:   cfg.MaxTextRunes,
-		ChunkMaxRunes:  cfg.ChunkMaxRunes,
-		ChunkBytes:     cfg.ChunkBytes,
-		MaxConcurrency: cfg.MaxConcurrency,
-		QueueTimeout:   cfg.QueueTimeout,
-		ChunkTimeout:   cfg.ChunkTimeout,
-		Cache:          cache,
-		Logger:         logger,
+		DefaultVoice:     cfg.DefaultVoice,
+		MaxTextRunes:     cfg.MaxTextRunes,
+		ChunkMaxRunes:    cfg.ChunkMaxRunes,
+		ChunkBytes:       cfg.ChunkBytes,
+		MaxConcurrency:   cfg.MaxConcurrency,
+		ChunkConcurrency: cfg.ChunkConcurrency,
+		QueueTimeout:     cfg.QueueTimeout,
+		ChunkTimeout:     cfg.ChunkTimeout,
+		Cache:            cache,
+		Logger:           logger,
 	}, streamer)
 
 	voiceSvc := voices.New(voices.NewEdgeFetcher(cfg.Proxy), cfg.VoiceCacheTTL)
@@ -156,8 +162,15 @@ func run() error {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := streamer.Prewarm(ctx); err != nil {
-			logger.Warn("预热 Edge 连接失败", "err", err)
+		n := cfg.MaxConcurrency
+		if n > 2 {
+			n = 2
+		}
+		for i := 0; i < n; i++ {
+			if err := streamer.Prewarm(ctx); err != nil {
+				logger.Warn("预热 Edge 连接失败", "err", err)
+				return
+			}
 		}
 	}()
 
