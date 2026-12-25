@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Cache 是合成结果的持久化缓存（按 key 存整段音频字节）。
@@ -46,10 +47,14 @@ func (c *diskCache) Get(key string) ([]byte, bool) {
 	if !validCacheKey(key) {
 		return nil, false
 	}
-	data, err := os.ReadFile(c.path(key))
+	path := c.path(key)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false
 	}
+	// 命中即刷新 mtime，使淘汰顺序按最近访问（真 LRU）
+	now := time.Now()
+	_ = os.Chtimes(path, now, now)
 	return data, true
 }
 
