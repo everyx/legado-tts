@@ -40,10 +40,10 @@ func TestParseConfigDefaults(t *testing.T) {
 	if cfg.ChunkMaxRunes != 500 {
 		t.Fatalf("default chunk-max-runes=%d, want 500", cfg.ChunkMaxRunes)
 	}
-	if cfg.ChunkConcurrency != 2 {
-		t.Fatalf("default chunk-concurrency=%d, want 2", cfg.ChunkConcurrency)
+	if cfg.ChunkConcurrency != 1 {
+		t.Fatalf("default chunk-concurrency=%d, want 1", cfg.ChunkConcurrency)
 	}
-	if cfg.MaxConcurrency != 4 || cfg.MaxTextRunes != 8000 || cfg.ChunkBytes != 4096 {
+	if cfg.MaxConcurrency != 1 || cfg.MaxTextRunes != 8000 || cfg.ChunkBytes != 4096 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 	if cfg.RetryBudget != 45*time.Second {

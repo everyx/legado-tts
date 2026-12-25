@@ -17,7 +17,7 @@
      4. `ListVoicesContext(ctx, proxy)`：resty 请求带 context。
      5. `StreamContextTo(ctx, w io.Writer)`：音频帧到达即写入 w，支持边合成边转发；`StreamContext` 改为其缓冲包装，行为不变。
      6. `Session`：可复用的 WebSocket 连接，同一条连接可顺序发起多次合成（每次新 `X-RequestId`、重发 `speech.config`），省掉每次请求的 TCP/TLS/WebSocket 握手；连接异常或 ctx 到期即关闭失效。
-3. **服务端自己切段 + 拼 MP3**：原库把整段文本塞进一条 SSML 经 64KiB WS 消息发送、不分段，也不解析时间戳。服务按句切块逐段合成，MP3 帧首尾相接；`webm` 容器不能拼，多段时拒绝。切段在**原始文本**上做、转义在每段上做，避免把 `&amp;` 切断。默认整段缓冲后返回精确 `Content-Length`；带 `stream=1` 时边收 Edge 的音频帧边写出（HTTP chunked，无 `Content-Length`），首字节从「全部合成完」提前到「第一帧到达」——实测 4 段文本首字节 1.3s、总时长 6.3s。多段文本时（仅 `stream=1`）第 1 段流式输出，其余段在后台并行预合成（`CHUNK_CONCURRENCY`，默认 2），按顺序写出，消除段间空档；非流式始终逐段顺序合成。
+3. **服务端自己切段 + 拼 MP3**：原库把整段文本塞进一条 SSML 经 64KiB WS 消息发送、不分段，也不解析时间戳。服务按句切块逐段合成，MP3 帧首尾相接；`webm` 容器不能拼，多段时拒绝。切段在**原始文本**上做、转义在每段上做，避免把 `&amp;` 切断。默认整段缓冲后返回精确 `Content-Length`；带 `stream=1` 时边收 Edge 的音频帧边写出（HTTP chunked，无 `Content-Length`），首字节从「全部合成完」提前到「第一帧到达」——实测 4 段文本首字节 1.3s、总时长 6.3s。多段文本时（仅 `stream=1`）第 1 段流式输出，默认串行逐段流式输出（`CHUNK_CONCURRENCY=1`、`MAX_CONCURRENCY=1`）；调高 `CHUNK_CONCURRENCY`/`MAX_CONCURRENCY` 时才启用后台并行预合成（最多提前预取 worker+1 段），按顺序写出；非流式始终逐段顺序合成。
 4. **参数全量透传并补齐 legado 直填体验**：edge 原生 `voice / rate / volume / pitch / format` 全支持，另加 `speed`（legado 的 `speakSpeed` 整数，10 = 1.0x），让 legado 官方默认模板 `?text={{encodeURIComponent(speakText)}}&speed={{speakSpeed}}` 直接可用，绕开 URL 模板里 `%` 编码的坑。库的 `proxy`、建连超时提升为服务端配置。**语速有效范围是 0.5x–2x**：实测上游把 `+100%/+200%/+400%` 截到同一结果（字节数相同）、`-50%/-90%/-100%` 相同；服务端显式把 rate 截到 `[-50%, +100%]`，legado 滑条 15–50 会落在 2.0x，不报错、不震荡。
 5. **文本预处理**：实测原库不转义 SSML（`text` 含 `&` 时上游返回 close 1007 `Invalid char '&' ... escape it`），服务层先剥控制字符，切段后对每段把 `& < >` 转成 `&amp; &lt; &gt;`；`voice` 原库零校验且直接拼进单引号属性，服务层强制正则白名单。
 
@@ -115,7 +115,7 @@ stream=1 时：
 - 每段：通过 `EdgeStreamer` 的连接池借一条 `edge_tts.Session`，在其上执行一次合成（`Synthesize(ctx, 段文本, w, SetVoice, SetRate, SetVolume, SetPitch, SetOutputFormat)`，流式与非流式共用）；`CHUNK_TIMEOUT`（默认 30s）派生 ctx，补丁版在 ctx 到期时关闭 WS 连接并回收 goroutine。流式下一段若在写出任何字节前失败仍按重试策略重试；本段已写出字节后失败不重试（避免重复音频），直接中断连接。
 - 连接池：池大小 `MAX_CONCURRENCY`，空闲超过 45s 或连接存活超过 3 分钟即关闭；启动时后台预热至多 2 条连接。借出的连接若在写出任何字节前失败（多为上游已关闭空闲连接），立即丢弃并换新连接重试一次，不消耗外层重试次数；成功后归还池中。实测本地未命中请求首字节从 ~1.3s 降到 0.4–0.8s。
 - 流式预取（仅 `stream=1`）：第 1 段占 1 个全局名额，预取 worker = `min(CHUNK_CONCURRENCY-1, MAX_CONCURRENCY-1)`（≤0 时退化为逐段串行流式）；第 1 段先流式输出，收到其**首字节后**才启动后续段预取（避免预取与第 1 段抢全局并发名额），预取按索引顺序投放、窗口 = worker 数 + 1（同一时刻最多提前合成 worker+1 段，避免长文本一次性把整段音频堆进内存）。非流式始终逐段顺序合成。任一段失败会取消其余在途段并优先返回真实错误；预取等并发名额超时（`KindBusy`）立即交回（不写 shared lastErr），主循环在 chunk0 结束后用**同一 `chunkRetryState` 与同一预算**以 `retryBusy=true` 兜底，尝试次数跨两段累计不重置；已写出首字节后失败仍中断连接。
-- 并发闸门：进程级信号量 `MAX_CONCURRENCY`（默认 4），等位时 `select r.Context().Done()`，等位超时 `QUEUE_TIMEOUT`（默认 30s）→ 503。
+- 并发闸门：进程级信号量 `MAX_CONCURRENCY`（默认 1，即全局串行），等位时 `select r.Context().Done()`，等位超时 `QUEUE_TIMEOUT`（默认 30s）→ 503。
 - 错误分类（按 `classifyEdgeError` 实际映射；补丁版握手失败带 HTTP 状态码，校时已在补丁内完成）：
   - `errors.Is(err, NoAudioReceived)`（上游静默无音频，多为音色下线）→ `KindVoiceUnavailable` 不重试，502；非法 MP3 前缀/空音频（本地校验失败）→ `KindUpstream` 在预算内重试（缓冲与流式统一在 attempt 内校验），耗尽 502。
   - 握手 `HandshakeError`：403 → `KindForbidden` 最多重试 1 次（无退避，已按响应 `Date` 校时），仍失败 502；429 → `KindRateLimited` 预算内重试（退避 `max(2s, jitteredBase)`）；其它状态 → `KindUpstream` 预算内重试，502。
@@ -158,8 +158,8 @@ stream=1 时：
 | `PROXY` | 空 | 透传给 `SetProxy` / `ListVoices` |
 | `MAX_TEXT_RUNES` | 8000 | 超限 413 |
 | `CHUNK_BYTES` / `CHUNK_MAX_RUNES` | 4096 / 500 | 切段上限 |
-| `MAX_CONCURRENCY` | 4 | 全局上游并发 |
-| `CHUNK_CONCURRENCY` | 2 | 流式预取 worker 数上限：预取 worker = `min(值-1, MAX_CONCURRENCY-1)`，1 表示关闭预取；非流式不受影响 |
+| `MAX_CONCURRENCY` | 1 | 全局上游并发（默认串行；多用户可调高） |
+| `CHUNK_CONCURRENCY` | 1 | 流式预取 worker 数上限：预取 worker = `min(值-1, MAX_CONCURRENCY-1)`，默认 1 表示关闭预取；需同时调高 `MAX_CONCURRENCY` 才生效；非流式不受影响 |
 | `QUEUE_TIMEOUT` / `CHUNK_TIMEOUT` / `DIAL_TIMEOUT` | 30s / 30s / 20s | 等位 / 单段合成 / 建连 |
 | `RETRY_BUDGET` | 45s | 每请求/flight 失败重试时间预算（只计失败尝试耗时与退避，成功不扣；`tts.New` 对 ≤0 兜底 45s；顺序路径额外失败等待 ≤ 预算，并行预取并集 ≤ 2×预算） |
 | `VOICE_CACHE_TTL` | 24h | 音色表缓存 |

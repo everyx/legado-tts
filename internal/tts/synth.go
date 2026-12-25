@@ -85,7 +85,7 @@ func New(cfg Config, streamer Streamer) *Synthesizer {
 		cfg.MaxConcurrency = 1
 	}
 	if cfg.ChunkConcurrency < 1 {
-		cfg.ChunkConcurrency = 2
+		cfg.ChunkConcurrency = 1
 	}
 	if cfg.RetryBudget <= 0 {
 		cfg.RetryBudget = defaultRetryBudget
