@@ -81,6 +81,7 @@ func newEnv(t *testing.T, opts ...func(*tts.Config)) *testEnv {
 		MaxConcurrency: 2,
 		QueueTimeout:   200 * time.Millisecond,
 		ChunkTimeout:   2 * time.Second,
+		RetryBudget:    100 * time.Millisecond,
 	}
 	for _, o := range opts {
 		o(&cfg)

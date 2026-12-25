@@ -31,6 +31,7 @@ type config struct {
 	ChunkConcurrency int
 	QueueTimeout     time.Duration
 	ChunkTimeout     time.Duration
+	RetryBudget      time.Duration
 	DialTimeout      time.Duration
 	VoiceCacheTTL    time.Duration
 	CacheDir         string
@@ -76,6 +77,7 @@ func parseConfig() (config, error) {
 	flag.IntVar(&cfg.ChunkConcurrency, "chunk-concurrency", envInt("CHUNK_CONCURRENCY", 2), "流式预取的 worker 数上限（预取 worker = 值-1；1 表示关闭预取）")
 	flag.DurationVar(&cfg.QueueTimeout, "queue-timeout", envDur("QUEUE_TIMEOUT", 30*time.Second), "等待并发名额的超时")
 	flag.DurationVar(&cfg.ChunkTimeout, "chunk-timeout", envDur("CHUNK_TIMEOUT", 30*time.Second), "单段合成超时")
+	flag.DurationVar(&cfg.RetryBudget, "retry-budget", envDur("RETRY_BUDGET", 45*time.Second), "单请求/flight 失败重试总时间预算")
 	flag.DurationVar(&cfg.DialTimeout, "dial-timeout", envDur("DIAL_TIMEOUT", 20*time.Second), "上游建连超时")
 	flag.DurationVar(&cfg.VoiceCacheTTL, "voice-cache-ttl", envDur("VOICE_CACHE_TTL", 24*time.Hour), "音色表缓存 TTL")
 	flag.StringVar(&cfg.CacheDir, "cache-dir", envStr("CACHE_DIR", ""), "磁盘缓存目录（空 = 不缓存）")
@@ -99,8 +101,8 @@ func parseConfig() (config, error) {
 	if cfg.ChunkConcurrency < 1 {
 		return cfg, errors.New("chunk-concurrency 必须 ≥ 1")
 	}
-	if cfg.QueueTimeout <= 0 || cfg.ChunkTimeout <= 0 || cfg.DialTimeout <= 0 || cfg.VoiceCacheTTL <= 0 {
-		return cfg, errors.New("超时与 TTL 配置必须为正")
+	if cfg.QueueTimeout <= 0 || cfg.ChunkTimeout <= 0 || cfg.RetryBudget <= 0 || cfg.DialTimeout <= 0 || cfg.VoiceCacheTTL <= 0 {
+		return cfg, errors.New("超时、重试预算与 TTL 配置必须为正")
 	}
 	if cfg.CacheDir != "" && cfg.CacheMaxMB < 1 {
 		return cfg, errors.New("cache-max-mb 必须 ≥ 1")
@@ -145,6 +147,7 @@ func run() error {
 		ChunkConcurrency: cfg.ChunkConcurrency,
 		QueueTimeout:     cfg.QueueTimeout,
 		ChunkTimeout:     cfg.ChunkTimeout,
+		RetryBudget:      cfg.RetryBudget,
 		Cache:            cache,
 		Logger:           logger,
 	}, streamer)

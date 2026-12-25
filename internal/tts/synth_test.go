@@ -48,6 +48,8 @@ func testConfig() Config {
 		ChunkConcurrency: 1,
 		QueueTimeout:     200 * time.Millisecond,
 		ChunkTimeout:     2 * time.Second,
+		RetryBudget:      2 * time.Second,
+		retryJitter:      func(d time.Duration) time.Duration { return d },
 	}
 }
 
