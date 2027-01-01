@@ -1,6 +1,6 @@
-# legado-tts 设计方案（v0.3）
+# legado-tts 设计方案（v0.5）
 
-给开源阅读 App「legado」用的在线朗读 TTS 服务：Go 单二进制，底层用 `edge-tts-go` 访问微软 Edge 朗读接口，对外暴露 legado 可直接填进「朗读引擎 → 在线朗读」的 HTTP 接口。
+给开源阅读 App「legado」用的在线朗读 TTS 服务：Go 服务，底层用 `edge-tts-go` 访问微软 Edge 朗读接口，并可选通过 purego 加载原生 mili-tts Rust 引擎；对外暴露 legado 可直接填进「朗读引擎 → 在线朗读」的 HTTP 接口，另附 mili 独立引擎接入（见 §8）。
 
 事实来源：`wujunwei928/edge-tts-go` main `df1e152`（2026-11-04）、`LegadoTeam/legado` main（浅克隆于 2026-12-24）。文中标「实测」的结论已在开发机对真实 Edge 接口验证过。
 
@@ -53,12 +53,12 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 | `speed` | 无 | 整数（JSON 里 `10` / `10.0` 都接受）1–100，映射 `rate = (speed-10)*10 %` 再截到 `[-50%, +100%]`；与 `rate` 同时出现 → 400 |
 | `volume` | `+0%` | `^[+-]?\d+%$`，不截断，上游自己处理 |
 | `pitch` | `+0Hz` | `^[+-]?\d+(Hz|%)$`，不截断，上游自己处理 |
-| `format` | `mp3` | `mp3`（48kbps）/ `mp3-hq`（96kbps）/ `webm`（24k 单声道 Opus） |
+| `format` | `mp3`（Edge）/ `wav`（mili） | Edge：`mp3`（48kbps）/ `mp3-hq`（96kbps）/ `webm`（24k 单声道 Opus）；mili：`wav` 为唯一允许值，显式 mp3/webm 返回 400 |
 | `stream` | `0` | `1`/`true` 启用流式响应；`0`/`false` 关闭。只影响响应方式，音频内容与缓存 key 不变 |
 
 - URL 查询串里 `+` 解码成空格：`rate=+10%` → `" 10%"`，归一化时去空格再补 `+`；`rate=30%` → `+30%`。
-- 成功：`200`，`Content-Type: audio/mpeg` 或 `audio/webm`，`Content-Length` 为精确字节数（整段缓冲后返回），`Cache-Control: no-store`，`X-Cache: HIT|MISS`，`X-Rate: <生效值>`（如 `+100%`）。
-- `stream=1` 成功：`200`，`Transfer-Encoding: chunked`（HTTP/1.1，无 `Content-Length`），`X-Accel-Buffering: no`（让 nginx 不缓冲），每收到一帧音频就 `Flush()`；缓存命中时仍走完整响应（带 `Content-Length`）并标 `X-Cache: HIT`。写出首字节后再出错无法改状态码，直接中断连接（`http.ErrAbortHandler`）让客户端感知流被截断。
+- 成功：`200`，Edge 为 `audio/mpeg` / `audio/webm`，mili 为 `audio/wav`；`Content-Length` 为精确字节数（整段缓冲后返回；mili 即使 `stream=1` 也走整段缓冲 WAV），`Cache-Control: no-store`，`X-Cache: HIT|MISS`，`X-Rate: <生效值>`（如 `+100%`）。
+- Edge `stream=1` 成功：`200`，`Transfer-Encoding: chunked`（HTTP/1.1，无 `Content-Length`），`X-Accel-Buffering: no`（让 nginx 不缓冲），每收到一帧音频就 `Flush()`；缓存命中时仍走完整响应（带 `Content-Length`）并标 `X-Cache: HIT`。写出首字节后再出错无法改状态码，直接中断连接（`http.ErrAbortHandler`）让客户端感知流被截断。mili 的 `stream=1` 不 chunked，仍返回带精确 `Content-Length` 的完整 WAV。
 - 失败：`Content-Type: text/plain; charset=utf-8`，一句可行动的中文（如 `音色 zh-CN-Xxx 不存在，见 /voices`），状态码按下表：
 
 | 状态码 | 场景 |
@@ -80,7 +80,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 
 ### 3.3 `GET /healthz`
 
-`200` + `{"voicesCached":bool,"inflight":int,"queued":int,"flights":int,"waiters":int}`。`flights` 为当前可合并的在途请求组数，`waiters` 为等待这些 flight 的请求数（含创建者）；不主动拨测上游。
+`200` + `{"voicesCached":bool,"inflight":int,"queued":int,"flights":int,"waiters":int,"mili":{"enabled":bool,"ready":bool,"inflight":int,"queued":int,"flights":int,"waiters":int}}`。顶层统计 Edge synthesizer；`flights`/`waiters` 含义同上；`mili.ready` 只表示原生引擎已加载（非主动探活）。不主动拨测上游。
 
 ## 4. 合成流水线
 
@@ -165,11 +165,18 @@ stream=1 时：
 | `VOICE_CACHE_TTL` | 24h | 音色表缓存 |
 | `CACHE_DIR` / `CACHE_MAX_MB` | 空 / 64 | 空 = 不缓存 |
 | `AUTH_TOKEN` | 空 | 非空时要求 `Authorization: Bearer <token>`，失败 401 text/plain |
+| `MILI_LIB_PATH` / `MILI_MODELS_DIR` | 空 | 两者都非空才启用 mili；`libmili_ffi.so` 与模型目录（trunk/yomi/3 个 film） |
+| `MILI_USER_DICT_ZH` / `MILI_USER_DICT_EN` | 空 | 启动加载的运行时中/英发音词典 |
+| `MILI_THREADS` | 2 | Rust 内部按句并行线程数 1–64 |
+| `MILI_MAX_CONCURRENCY` | 1 | mili 独立并发闸门 |
+| `MILI_TIMEOUT` | 60s | mili 单段合成超时；mili `RetryBudget = QUEUE_TIMEOUT + MILI_TIMEOUT + 5s` |
+| `MILI_MAX_ATTEMPTS` | 1 | mili 单段最大尝试次数 1–8 |
+| `MILI_MAX_TEXT_RUNES` | 2000 | mili 文本上限，实际取 `min(该值, MAX_TEXT_RUNES)`；超限 413 |
 | HTTP 服务 | — | `ReadHeaderTimeout 10s`、`ReadTimeout 15s`（覆盖慢速 body）、`IdleTimeout 60s`、请求体上限 128KiB；响应阶段用 `http.ResponseController.SetWriteDeadline(now+30s)` 兜写阻塞 |
 
 ## 6. 代码结构与依赖
 
-- 依赖：fork 版 `edge-tts-go`（`go.mod replace` 指向 fork 补丁分支的 commit 伪版本；补丁与 PR 说明都放 fork 仓库里，本仓库不复制源码、不建 `third_party`）；其余只用标准库：`net/http`（Go 1.22 路由）、`log/slog`。不引框架。
+- 依赖：fork 版 `edge-tts-go`（`go.mod replace` 指向 fork 补丁分支的 commit 伪版本；补丁与 PR 说明都放 fork 仓库里，本仓库不复制源码、不建 `third_party`）；`github.com/ebitengine/purego v0.11.3`（加载 mili 原生库）；其余标准库 `net/http`（Go 1.22+ 路由）、`log/slog`。Go 模块版本 1.27（purego 要求 ≥1.25）；Rust 工具链 1.101.0。
 - 结构：
   - `main.go`：配置解析、装配、启动与优雅关闭
   - `internal/tts`：清洗、切段、转义、拼接、缓存、并发/重试（`retry.go` 请求级预算/统一重试/attempt 日志）、single-flight（`flight.go`）编排。上游调用抽象为可注入接口 `streamer interface { Stream(ctx, text string, p Params) ([]byte, error) }`，真实实现包 `edge_tts`，测试注入阻塞/超时/各类错误/带 ID3 的假实现
@@ -186,3 +193,51 @@ stream=1 时：
 - MP3 跨段拼接存在编码器 delay 造成的微小接缝；若未来上游加 ID3/Xing 帧，剥离逻辑只处理 ID3v2，Xing 需届时处理。
 - 重试预算是请求级“额外失败等待”上限：真实故障持续期间，单请求最坏多等约 `RETRY_BUDGET`（并行预取 ≤2×预算）后返回 502/504，legado 侧仍可能将该段按静音跳过或暂停（客户端行为）；日志可定位每次 attempt 与最终原因。
 - single-flight 共享流式请求会保留整段音频缓冲，内存上界见 §4.5（不含满 flight 回退路径）；legado 重复请求共享同一方言/模式时收益最大，混合 stream/non-stream 时后加入者的首字节会延迟到首次缓冲产出；缓存二次确认命中流式响应带 `Content-Length` 属正常特例。
+
+
+## 8. mili-tts 独立引擎（v0.5）
+
+mili 作为**独立引擎**接入（不做 Edge fallback），Go 服务不引入 cgo、不运行 Python；Rust 侧编译为 cdylib，由 Go 用 `purego` 动态加载。接口留在 `internal/mili.Engine`，后续可把实现替换为 Go 1.28 `simd` 纯 Go 后端。
+
+### 8.1 触发、协议与参数
+
+- 音色前缀 `mili-` 选择引擎（大小写敏感，`MILI-` 前缀 400）：`mili-suqing`、`mili-linxi`、`mili-luchuan`；`voice` 缺省时先代入 `DEFAULT_VOICE` 再判定引擎；`main` 启动校验 `DEFAULT_VOICE` 若为 mili 音色必须小写、mili 已启用且是上述三者之一。
+- mili 参数：`format` 省略或 `wav`（其他 400）；`volume`/`pitch` 仅接受语义零值（解析后数值为 0，`0%`/`+0%`/`-0%`/`+0Hz` 等价），否则 400；`rate` 仍按全局规则归一化并映射到 `speed = 1 + rate%/100`（0.5–2.0）。
+- 响应始终 `200 + audio/wav + 精确 Content-Length`，即使请求带 `stream=1` 也不 chunked；`format=webm` 对 mili 返回 400。mili 纯标点/无发音内容返回 400（不返回静音 WAV）。
+- Legado 播放依据：`HttpReadAloudService` 走 Media3 ExoPlayer 按内容嗅探；其自身静音占位为 24kHz mono PCM16 WAV 且默认百度 TTS 用 `contentType: audio/wav`。mili 响应为同格式 WAV；Legado 的 `HttpTTS.contentType` 需留空、`audio/wav` 或 `audio/.*`（已有 `audio/mpeg` 源需独立建 mili 源或改成可匹配两者）。
+- 缓存 key 包含 `namespace=mili:<sha256(libmili_ffi.so + 5 个模型文件 + 可选词典)>` 短指纹；Edge 无 namespace、旧 cache key 不变（有 golden 回归测试）。mili 共享磁盘缓存，模型/库升级自动失效旧 mili 缓存。WAV 缓存命中时用 `PrepareWAV` 复验，损坏缓存按 miss 重新合成（空/截断/坏 RIFF 不会直接返回）。
+
+### 8.2 Rust 侧（`mili-ffi/`）
+
+- 依赖钉死：`zh_frontend`/`en_frontend` = mili-tts `e993a998ac4ef55d090f2c5bd6f881749eac1f8a`（含 `neural-yomi`）；`chibi-core`/`chibi-tts` = `f0da3a1bb62d09ccec84401378bc63c64692b373`；`serde`；`Cargo.lock` 与 `rust-toolchain.toml`（1.101.0）提交；`crate-type=["cdylib"]`，`panic="unwind"`。
+- 模型固定来自 HF `kevinzhow/mili-tts` tag `v0.3.3`（repo commit `c9bf052c...`），本地平铺文件名/SHA256：
+  - `trunk.gguf` ← `mili-tts-zh-en/mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf` `7d906c8c849f80d1bec8a5b61e368c3bcbd0ac3d2d1cdcf8dfcf5fe550d3b5a6`
+  - `suqing.film.gguf` ← `...suqing-pn1p0-q8_0.film.gguf` `0bda8bbb64a0ef5a8d24eca13f08332145273f5da3faa57625a42e9263547c08`
+  - `linxi.film.gguf` ← `...linxi-pn1p0-q8_0.film.gguf` `7165b0314f631c36df56e6b89367e212087c939e13638d444d749d0fd1bae85b`
+  - `luchuan.film.gguf` ← `...luchuan-pn1p0-q8_0.film.gguf` `6e58988e787758a763e47332b47d80ca2c78d8492eabbaed4d6e4835bc118df6`
+  - `yomi.gguf` ← `mili-yomi-zh/mili-yomi-zh-q8_0.gguf` `3b0047ca00e52fbb7b19c74f8d8ccabff23720aa92dfbd1479df695614a54003`
+  - 下载/校验脚本 `scripts/fetch-mili-models.sh`；`LICENSE`/`NOTICE` 拷入镜像。
+- 内存：模型读入自有的 32-byte 对齐缓冲 `AlignedBytes`；`LoadedTrunk`/`LoadedFilm` 用 `ManuallyDrop` 显式按「先 model/adapter、后 bytes」析构，`mili_destroy` 正常释放不泄漏。
+- 引擎 `MiliEngine { inner: EngineInner }`；`EngineInner` 通过编译期 `Send + Sync` 断言，合成路径对前端/模型只读，无全局 Mutex，`MILI_MAX_CONCURRENCY>1` 时多个请求真正并行（内部再按 `MILI_THREADS` 分句并行；总线程约为二者乘积，不要在小主机上同时调大）。FFI 边界 `catch_unwind` 捕获 panic 转为错误码，不影响后续调用。
+- 文本处理：Rust 内部用 `web/wasm/src/bilingual.rs`（v0.3.3 拷贝）按 zh≤60/en≤180/cs≤120 切句 + `ZhFrontend`/`EnFrontend`/`MiliYomiZh` 音素化；每句有效语速 `clamp(user_speed * default_speed, 0.25, 4.0)`（default zh=0.98/en=0.92/cs=0.95）；`seed=0`；`pitch_shift` 必须 finite（HTTP 层固定 0）；按 `threads` 分批 `std::thread::scope` 并保持顺序；每句 `limit_peak` 后转 PCM16，最终拼为单个 44 字节头 canonical WAV（24kHz mono PCM16）。无可发音句子/未知 voice/未知 symbol/非法参数 → `MILI_ERR_INVALID`；模型加载 → `MILI_ERR_MODEL`；非有限样本/内部合成 → `MILI_ERR_SYNTH`；worker panic → `MILI_ERR_PANIC`；取消 → `MILI_ERR_CANCELLED`。
+- C ABI：`mili_abi_version`、`mili_create(models_dir, ud_zh, ud_en, threads, err_buf, err_cap)`、`mili_destroy`、`mili_voices(engine, out_buf, out_cap)`（返回所需字节数含 NUL，cap 不足不写入）、`mili_synthesize(..., text_ptr/len, voice, speed, pitch_shift, seed, cancel, out_buf, out_len, err_buf, err_cap)`（错误时保证 `*out_buf=NULL,*out_len=0`，成功分配 `Box<[u8]>`）、`mili_cancel_*`、`mili_free_buffer(ptr,len)`（按精确 slice 重建释放）。所有 FFI 边界 `catch_unwind` + 捕获错误码；错误缓冲 UTF-8 字符边界截断。
+- 取消：`MiliCancel` 内 `AtomicBool`；Go watcher 在 `ctx.Done()` 调用 `mili_cancel_request`，Rust 在句子/批次之间检查；粒度 = 当前批次句子完成前，不可中断单句模型推理。
+
+### 8.3 Go 侧（`internal/mili`、`internal/tts`、`internal/httpapi`、`internal/voices`、`main.go`）
+
+- `purego v0.11.3`（`go.mod` go 1.27；Linux amd64/arm64，`Dlopen RTLD_NOW|RTLD_LOCAL`；`Open` 对 `RegisterLibFunc` 缺符号 panic 做 recover 转 error，校验 ABI=1、必需音色、模型缺失失败）。Go 签名用 `*byte`/`**byte`/`*uintptr`/`float32`；字符串 NUL 字节切片调用期间 KeepAlive；text 调用内复制；输出 `unsafe.Slice` 拷贝后 free，上限 256MiB 防异常长度。
+- `Service.Close`：`sync.Once` 保证 `mili_destroy` 最多一次；跟踪 in-flight，`closeTimeout` 默认 5s 可注入；超时跳过 destroy/`Dlclose` 并返回 `CodeClosed`，进程退出回收；`Healthy()` 在关闭前表示已加载。
+- 参数/格式：`FormatWAV`，`Params.ContentType` 返回 `audio/wav`；`PrepareWAV` 严格校验 canonical 44 字节 RIFF/WAVE/fmt PCM mono 24k 16bit/data 长度（拒绝额外块/截断）；`prepareChunkForFormat` 统一 MP3/WAV/WebM；`runBuffered` WAV 逐 chunk 校验后收集 PCM，最终写单一 WAV 头；`SynthesizeStream` 对 WAV 委托 `Synthesize`（缓存命中返回 `Cached`，未命中整段写一次），`streamingAttempt` 非流式回退对 WAV 防御报错；`stream=1` 的 mili 请求在 HTTP 层始终走 `Synthesize + writeFullAudio`。
+- `Streamer` 接口改为纯文本：三处 `EscapeSSML` 移除（`synthOne`/`runStream`/`streamChunksPipelined` chunk0），`EdgeStreamer.run` 内统一转义并保留 `EdgeStreamer` 转义单测。
+- `Synthesizer.Config` 新增 `MaxAttempts`（≤0 默认 8；`runChunkAttempts` 使用）与 `CacheNamespace`（非空才加入 cache key）；mili 配置 `MaxConcurrency=MILI_MAX_CONCURRENCY`、`ChunkConcurrency=1`、`MaxTextRunes=min(MILI_MAX_TEXT_RUNES,MAX_TEXT_RUNES)`、`ChunkTimeout=MILI_TIMEOUT`、`RetryBudget=QUEUE_TIMEOUT+MILI_TIMEOUT+5s`（避免排队后首次 attempt 被预算截断）、`MaxAttempts=MILI_MAX_ATTEMPTS`（默认 1）、`CacheNamespace=mili:<fingerprint>`；Edge 配置不变。
+- `MiliStreamer` 实现纯 `Streamer`（不实现 `StreamingStreamer`）：直调时也校验 `FormatWAV`、零值 volume/pitch 与可解析 rate，否则 400；去 `mili-` 前缀、`speed=1+rate%/100`、plain text、seed=0；错误映射：ctx DeadlineExceeded→`KindTimeout`、Canceled→`KindCanceled` 优先于 Rust 错误码；`CodeInvalid`→`KindBadRequest`，`CodeCancelled`→`KindCanceled`，`CodeTimeout`→`KindTimeout`，其余→`KindUpstream`。
+- HTTP：`Config` 保留 `Synthesizer`（Edge），新增可选 `MiliSynthesizer`、`MiliVoices`、`MiliMaxTextRunes`；`mili-*` 未启用返回 400 明确提示，未知后缀 400；mili 文本超过有效上限 413；`/healthz` 新增 `mili` 对象；`/voices` 通过 `voices.NewWithStatic(fetch, ttl, static)` 合并静态音色：Edge fetch 失败且无旧表时仅返回静态表并进入 `staticOnly`，`Check` 对静态命中 known=true、未命中 known=false 放行 Edge，按 `min(ttl, 30s)` 后台重试 Edge，避免 24h 误杀 Edge 请求；Edge fetch 成功时静态音色去重合并，Edge 优先。
+- `main.go` 严格解析 `MILI_*`（非法整数/时长在对应 flag 未显式覆盖时报错，flag 优先）；启用真值表：两者均空=关闭，任一非空=要求两者齐全，加载/指纹失败启动失败；启动时计算模型/词典/库指纹；`DEFAULT_VOICE` 只在前缀大小写/启用状态在 parse 阶段校验，音色存在性在 `mili.Open` 后按引擎实际 `Voices()` 校验；关闭时 `srv.Shutdown` 后 `Engine.Close`（best effort，超时跳过 destroy/`Dlclose`、`sync.Once` 不重试，进程退出由 OS 回收；`httpapi` 通过 `MiliHealthy` 使用引擎真实 `Healthy()` 填 `mili.ready`）。
+
+### 8.4 构建、部署、测试与限制
+
+- Rust 构建：`mili-ffi/` crate 固定 rev/Cargo.lock/rust-toolchain 1.101.0；Docker 用 `--platform=$BUILDPLATFORM rust:1.101.0-bookworm`，amd64 用本机 gcc，arm64 安装 `gcc-aarch64-linux-gnu` 并设 cargo linker/CC 交叉编译 `aarch64-unknown-linux-gnu`；模型 stage 用 `scripts/fetch-mili-models.sh` 下载校验并拷贝 LICENSE/NOTICE。
+- 运行镜像：因 purego 在 Linux `!cgo` 下链接 `libdl.so.2`，**全量切换为 glibc 的 `debian:bookworm-slim`**（与 Rust builder 同 bookworm 避免 GLIBC 不匹配），安装 `ca-certificates`、`libgcc-s1`，创建 uid/gid 65532 用户与 `/cache`；复制 `/usr/local/lib/mili/libmili_ffi.so`、`/models/mili`；默认不设 MILI env（opt-in）。不能用 distroless/static 或 Alpine/musl runtime。
+- CI：test job 跑 `cargo build/test --locked --release`（无模型单测）、下载校验模型后带 `MILI_TEST_MODELS_DIR` 跑 Rust 模型 smoke（三音色/并发/取消）、`go vet/test -race/build`（`internal/mili` fake C 包含真实 `mili_ffi.h`，校验参数顺序/分配长度释放/缺符号 recover/取消/Close）、`CGO_ENABLED=0 go test ./internal/mili`（purego 无 cgo 路径）、真实 `.so`+模型的 Go `RealEngineSmoke`（三音色）；docker job 用 buildx 分别构建 amd64/arm64 并**在两个架构上做真实容器 smoke**（启用 mili，`/healthz` mili enabled/ready，三个 `mili-*` 音色 `stream=1` 均返回 200 audio/wav + 精确 Content-Length + RIFF；arm64 走 QEMU）；release workflow 同样配置 QEMU 以执行目标架构 runtime stage。GHCR 多架构构建保持不变。
+- 测试覆盖：参数矩阵、PrepareWAV 字段级、多段 WAV 合并/缓存/flight、`SynthesizeStream` WAV 委托、`MiliStreamer` 映射/取消/超时、Edge Streamer 转义、缓存 key golden+namespace、voices 静态回退/30s 重试/Check、HTTP mili 路由/content-type/content-length/健康检查校验；Rust 无模型 ABI/voices/effective speed/空 WAV/取消测试，带模型 smoke 覆盖 suqing 合成 + 并发 suqing/linxi；Go `RealEngineSmoke` 覆盖三音色；容器 smoke 覆盖 amd64/arm64 三音色；main MILI 严格解析/默认音色校验；legado 真机按段播放/拖动/`.mp3` 缓存嗅探验证项（需人工在目标 legado 版本确认）。
+- 非目标/限制：mili 无 MP3/Opus/WebM/流式 WAV；WAV 体积约 MP3 8 倍（24kHz PCM16 48KB/s），默认 mili 文本上限 2000 rune 控制单段内存/缓存；`mili.ready` 表示引擎已加载且未关闭（非主动合成探活）；Rust panic/segfault 仍可能影响进程（FFI catch_unwind 捕获 Rust panic；原生库 segfault 无法捕获）；Go 1.28 `simd` 后端为后续独立迭代，不在此 PR；Dockerfile 的多架构 Rust 交叉编译要求构建平台为 amd64（或原生 arm64 构建 arm64），非 amd64 构建平台交叉编译 amd64 会明确失败。
