@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/everyx/legado-tts/internal/httpapi"
+	"github.com/everyx/legado-tts/internal/mili"
 	"github.com/everyx/legado-tts/internal/tts"
 	"github.com/everyx/legado-tts/internal/voices"
 )
@@ -38,6 +41,17 @@ type config struct {
 	CacheMaxMB       int
 	AuthToken        string
 	ShowVersion      bool
+
+	MiliEnabled        bool
+	MiliLibPath        string
+	MiliModelsDir      string
+	MiliUserDictZH     string
+	MiliUserDictEN     string
+	MiliThreads        int
+	MiliMaxConcurrency int
+	MiliTimeout        time.Duration
+	MiliMaxAttempts    int
+	MiliMaxTextRunes   int
 }
 
 func envStr(key, def string) string {
@@ -83,8 +97,63 @@ func parseConfig() (config, error) {
 	flag.StringVar(&cfg.CacheDir, "cache-dir", envStr("CACHE_DIR", ""), "磁盘缓存目录（空 = 不缓存）")
 	flag.IntVar(&cfg.CacheMaxMB, "cache-max-mb", envInt("CACHE_MAX_MB", 64), "磁盘缓存上限 MB")
 	flag.StringVar(&cfg.AuthToken, "auth-token", envStr("AUTH_TOKEN", ""), "可选鉴权 token（Authorization: Bearer <token>）")
+
+	envParseErrs := map[string]error{}
+	envIntStrict := func(key string, def int) int {
+		v, ok := os.LookupEnv(key)
+		if !ok || v == "" {
+			return def
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			if _, exists := envParseErrs[key]; !exists {
+				envParseErrs[key] = fmt.Errorf("%s 不是合法整数：%q", key, v)
+			}
+			return def
+		}
+		return n
+	}
+	envDurStrict := func(key string, def time.Duration) time.Duration {
+		v, ok := os.LookupEnv(key)
+		if !ok || v == "" {
+			return def
+		}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			if _, exists := envParseErrs[key]; !exists {
+				envParseErrs[key] = fmt.Errorf("%s 不是合法时长：%q", key, v)
+			}
+			return def
+		}
+		return d
+	}
+	flag.StringVar(&cfg.MiliLibPath, "mili-lib-path", envStr("MILI_LIB_PATH", ""), "mili 原生库 .so 路径（空 = 禁用 mili）")
+	flag.StringVar(&cfg.MiliModelsDir, "mili-models-dir", envStr("MILI_MODELS_DIR", ""), "mili 模型目录（启用时必填）")
+	flag.StringVar(&cfg.MiliUserDictZH, "mili-user-dict-zh", envStr("MILI_USER_DICT_ZH", ""), "mili 中文发音词典路径")
+	flag.StringVar(&cfg.MiliUserDictEN, "mili-user-dict-en", envStr("MILI_USER_DICT_EN", ""), "mili 英文发音词典路径")
+	flag.IntVar(&cfg.MiliThreads, "mili-threads", envIntStrict("MILI_THREADS", 2), "mili Rust 内部并行线程数（1–64）")
+	flag.IntVar(&cfg.MiliMaxConcurrency, "mili-max-concurrency", envIntStrict("MILI_MAX_CONCURRENCY", 1), "mili 全局并发上限")
+	flag.DurationVar(&cfg.MiliTimeout, "mili-timeout", envDurStrict("MILI_TIMEOUT", 60*time.Second), "mili 单段合成超时")
+	flag.IntVar(&cfg.MiliMaxAttempts, "mili-max-attempts", envIntStrict("MILI_MAX_ATTEMPTS", 1), "mili 单段最大尝试次数（1–8）")
+	flag.IntVar(&cfg.MiliMaxTextRunes, "mili-max-text-runes", envIntStrict("MILI_MAX_TEXT_RUNES", 2000), "mili 单次请求文本上限")
 	flag.BoolVar(&cfg.ShowVersion, "version", false, "打印版本号并退出")
 	flag.Parse()
+	if len(envParseErrs) > 0 {
+		setFlags := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+		envToFlag := map[string]string{
+			"MILI_THREADS":         "mili-threads",
+			"MILI_MAX_CONCURRENCY": "mili-max-concurrency",
+			"MILI_TIMEOUT":         "mili-timeout",
+			"MILI_MAX_ATTEMPTS":    "mili-max-attempts",
+			"MILI_MAX_TEXT_RUNES":  "mili-max-text-runes",
+		}
+		for envKey, err := range envParseErrs {
+			if !setFlags[envToFlag[envKey]] {
+				return cfg, err
+			}
+		}
+	}
 
 	if cfg.MaxTextRunes < 1 {
 		return cfg, errors.New("max-text-runes 必须 ≥ 1")
@@ -106,6 +175,33 @@ func parseConfig() (config, error) {
 	}
 	if cfg.CacheDir != "" && cfg.CacheMaxMB < 1 {
 		return cfg, errors.New("cache-max-mb 必须 ≥ 1")
+	}
+	if cfg.MiliThreads < 1 || cfg.MiliThreads > 64 {
+		return cfg, errors.New("mili-threads 必须在 1–64 之间")
+	}
+	if cfg.MiliMaxConcurrency < 1 {
+		return cfg, errors.New("mili-max-concurrency 必须 ≥ 1")
+	}
+	if cfg.MiliTimeout <= 0 {
+		return cfg, errors.New("mili-timeout 必须为正")
+	}
+	if cfg.MiliMaxAttempts < 1 || cfg.MiliMaxAttempts > 8 {
+		return cfg, errors.New("mili-max-attempts 必须在 1–8 之间")
+	}
+	if cfg.MiliMaxTextRunes < 1 {
+		return cfg, errors.New("mili-max-text-runes 必须 ≥ 1")
+	}
+	cfg.MiliEnabled = cfg.MiliLibPath != "" || cfg.MiliModelsDir != ""
+	if cfg.MiliEnabled && (cfg.MiliLibPath == "" || cfg.MiliModelsDir == "") {
+		return cfg, errors.New("启用 mili 时必须同时设置 MILI_LIB_PATH 与 MILI_MODELS_DIR")
+	}
+	if strings.HasPrefix(strings.ToLower(cfg.DefaultVoice), mili.VoicePrefix) {
+		if !strings.HasPrefix(cfg.DefaultVoice, mili.VoicePrefix) {
+			return cfg, errors.New("DEFAULT_VOICE 的 mili 前缀必须为小写 mili-")
+		}
+		if !cfg.MiliEnabled {
+			return cfg, errors.New("DEFAULT_VOICE 是 mili 音色但 mili 引擎未启用")
+		}
 	}
 	return cfg, nil
 }
@@ -152,7 +248,64 @@ func run() error {
 		Logger:           logger,
 	}, streamer)
 
-	voiceSvc := voices.New(voices.NewEdgeFetcher(cfg.Proxy), cfg.VoiceCacheTTL)
+	edgeFetcher := voices.NewEdgeFetcher(cfg.Proxy)
+	var miliSynth *tts.Synthesizer
+	var miliVoices []string
+	var miliVoiceEntries []voices.Voice
+	var miliHealthy func() bool
+	miliMaxTextRunes := cfg.MiliMaxTextRunes
+	if miliMaxTextRunes > cfg.MaxTextRunes {
+		miliMaxTextRunes = cfg.MaxTextRunes
+	}
+	if cfg.MiliEnabled {
+		eng, err := mili.Open(mili.Config{
+			LibPath:      cfg.MiliLibPath,
+			ModelsDir:    cfg.MiliModelsDir,
+			UserDictZH:   cfg.MiliUserDictZH,
+			UserDictEN:   cfg.MiliUserDictEN,
+			Threads:      uint32(cfg.MiliThreads),
+			CloseTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			return fmt.Errorf("初始化 mili 引擎失败: %w", err)
+		}
+		defer func() {
+			if err := eng.Close(); err != nil {
+				logger.Warn("关闭 mili 引擎失败", "err", err)
+			}
+		}()
+		fp, err := eng.Fingerprint()
+		if err != nil {
+			return fmt.Errorf("计算 mili 缓存指纹失败: %w", err)
+		}
+		miliVoices = eng.Voices()
+		miliVoiceEntries = mili.VoiceEntries(miliVoices)
+		miliHealthy = eng.Healthy
+		if mili.IsVoice(cfg.DefaultVoice) && !slices.Contains(miliVoices, mili.BaseVoice(cfg.DefaultVoice)) {
+			return fmt.Errorf("DEFAULT_VOICE 的 mili 音色不存在：%s", cfg.DefaultVoice)
+		}
+		miliSynth = tts.New(tts.Config{
+			DefaultVoice:     cfg.DefaultVoice,
+			MaxTextRunes:     miliMaxTextRunes,
+			ChunkMaxRunes:    cfg.ChunkMaxRunes,
+			ChunkBytes:       cfg.ChunkBytes,
+			MaxConcurrency:   cfg.MiliMaxConcurrency,
+			ChunkConcurrency: 1,
+			QueueTimeout:     cfg.QueueTimeout,
+			ChunkTimeout:     cfg.MiliTimeout,
+			RetryBudget:      cfg.QueueTimeout + cfg.MiliTimeout + 5*time.Second,
+			MaxAttempts:      cfg.MiliMaxAttempts,
+			CacheNamespace:   "mili:" + fp,
+			Cache:            cache,
+			Logger:           logger,
+		}, tts.NewMiliStreamer(eng))
+	}
+	var voiceSvc *voices.Service
+	if len(miliVoiceEntries) > 0 {
+		voiceSvc = voices.NewWithStatic(edgeFetcher, cfg.VoiceCacheTTL, miliVoiceEntries)
+	} else {
+		voiceSvc = voices.New(edgeFetcher, cfg.VoiceCacheTTL)
+	}
 
 	// 启动时后台预热音色表与一条 Edge 连接，失败不影响启动
 	go func() {
@@ -178,12 +331,16 @@ func run() error {
 	}()
 
 	handler := httpapi.New(httpapi.Config{
-		DefaultVoice: cfg.DefaultVoice,
-		MaxTextRunes: cfg.MaxTextRunes,
-		AuthToken:    cfg.AuthToken,
-		Synthesizer:  synth,
-		Voices:       voiceSvc,
-		Logger:       logger,
+		DefaultVoice:     cfg.DefaultVoice,
+		MaxTextRunes:     cfg.MaxTextRunes,
+		AuthToken:        cfg.AuthToken,
+		Synthesizer:      synth,
+		Voices:           voiceSvc,
+		Logger:           logger,
+		MiliSynthesizer:  miliSynth,
+		MiliVoices:       miliVoices,
+		MiliMaxTextRunes: miliMaxTextRunes,
+		MiliHealthy:      miliHealthy,
 	})
 
 	srv := &http.Server{
@@ -197,7 +354,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("legado-tts listening", "addr", cfg.ListenAddr, "default_voice", cfg.DefaultVoice)
+		logger.Info("legado-tts listening", "addr", cfg.ListenAddr, "default_voice", cfg.DefaultVoice, "mili_enabled", cfg.MiliEnabled)
 		errCh <- srv.ListenAndServe()
 	}()
 
