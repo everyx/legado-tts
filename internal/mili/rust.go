@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -22,15 +23,6 @@ const (
 	maxMiliWAVBytes   = 256 << 20
 	maxVoicesCSVBytes = 1024
 )
-
-// ModelFileNames are the fixed flat model files expected in Config.ModelsDir.
-var ModelFileNames = []string{
-	"trunk.gguf",
-	"yomi.gguf",
-	"suqing.film.gguf",
-	"linxi.film.gguf",
-	"luchuan.film.gguf",
-}
 
 type bindings struct {
 	abiVersion func() uint32
@@ -50,6 +42,7 @@ type Service struct {
 	libHandle    uintptr
 	b            *bindings
 	libPath      string
+	libHash      string
 	modelDir     string
 	fingerprint  []string
 	voices       []string
@@ -62,13 +55,66 @@ type Service struct {
 	closeErr  error
 }
 
-// Open loads libPath, validates the ABI and symbols, creates the native engine and returns it.
-func Open(cfg Config) (Engine, error) {
-	if cfg.LibPath == "" {
-		return nil, errf(CodeInternal, "MILI_LIB_PATH 不能为空")
+// SystemLibraryAvailable probes whether the system dynamic loader can actually resolve
+// libmili_ffi.so (LD_LIBRARY_PATH / ld.so.cache / system dirs). It loads and immediately
+// closes the library once; Rust cdylibs have no side-effecting constructors.
+func SystemLibraryAvailable() bool {
+	return probeSystemLibrary() == nil
+}
+
+func probeSystemLibrary() error {
+	lib, err := purego.Dlopen(SystemLibraryName, purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		return err
 	}
+	_ = purego.Dlclose(lib)
+	return nil
+}
+
+// ResolveLibrary returns the explicit path, or SystemLibraryName if the system loader can
+// find it. Returns an error wrapping ErrLibraryNotFound when no system library is available.
+func ResolveLibrary(explicit string) (string, error) {
+	if explicit != "" {
+		info, err := os.Stat(explicit)
+		if err != nil {
+			return "", fmt.Errorf("mili 原生库不存在：%s: %w", explicit, err)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("mili 原生库路径是目录：%s", explicit)
+		}
+		return explicit, nil
+	}
+	if err := probeSystemLibrary(); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrLibraryNotFound, err)
+	}
+	return SystemLibraryName, nil
+}
+
+// loadedLibraryHash resolves the mapped libmili_ffi.so path from /proc/self/maps and hashes
+// the actual file so cache namespaces change when a system-loader library is upgraded.
+// Failing to determine it is an error rather than a silent constant that would keep stale
+// cached audio across upgrades.
+func loadedLibraryHash() (string, error) {
+	data, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		return "", fmt.Errorf("读取 /proc/self/maps 失败：%w", err)
+	}
+	path := parseMapsLibraryPath(string(data), SystemLibraryName)
+	if path == "" {
+		return "", fmt.Errorf("/proc/self/maps 中找不到已加载的 %s", SystemLibraryName)
+	}
+	sum, err := fileSHA256(path)
+	if err != nil {
+		return "", fmt.Errorf("计算已加载 mili 库 %s 指纹失败：%w", path, err)
+	}
+	return sum, nil
+}
+
+// Open resolves libPath (explicit path or system soname), validates the ABI and symbols,
+// creates the native engine and returns it.
+func Open(cfg Config) (Engine, error) {
 	if cfg.ModelsDir == "" {
-		return nil, errf(CodeModel, "MILI_MODELS_DIR 不能为空")
+		return nil, errf(CodeModel, "mili 模型目录不能为空")
 	}
 	if cfg.Threads == 0 {
 		cfg.Threads = 2
@@ -81,9 +127,23 @@ func Open(cfg Config) (Engine, error) {
 		closeWait = cfg.CloseTimeout
 	}
 
-	lib, err := purego.Dlopen(cfg.LibPath, purego.RTLD_NOW|purego.RTLD_LOCAL)
+	source, err := ResolveLibrary(cfg.LibPath)
 	if err != nil {
-		return nil, &Error{Code: CodeModel, Msg: fmt.Sprintf("加载 %s 失败：%v", cfg.LibPath, err), Err: err}
+		return nil, &Error{Code: CodeModel, Msg: err.Error(), Err: err}
+	}
+	lib, err := purego.Dlopen(source, purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		return nil, &Error{Code: CodeModel, Msg: fmt.Sprintf("加载 %s 失败（可设置 MILI_LIB_PATH，或通过 LD_LIBRARY_PATH/ldconfig 将 libmili_ffi.so 加入系统库搜索路径）：%v", source, err), Err: err}
+	}
+	var libHash string
+	if source == SystemLibraryName {
+		libHash, err = loadedLibraryHash()
+	} else {
+		libHash, err = fileSHA256(source)
+	}
+	if err != nil {
+		_ = purego.Dlclose(lib)
+		return nil, &Error{Code: CodeModel, Msg: fmt.Sprintf("计算 mili 库指纹失败：%v", err), Err: err}
 	}
 	b, err := bindSymbols(lib)
 	if err != nil {
@@ -124,7 +184,7 @@ func Open(cfg Config) (Engine, error) {
 		return nil, &Error{Code: CodeModel, Msg: "mili 初始化失败：" + cStringAt(errBuf)}
 	}
 
-	fpPaths := []string{cfg.LibPath}
+	var fpPaths []string
 	for _, name := range ModelFileNames {
 		fpPaths = append(fpPaths, joinPath(cfg.ModelsDir, name))
 	}
@@ -138,7 +198,8 @@ func Open(cfg Config) (Engine, error) {
 		handle:       handle,
 		libHandle:    lib,
 		b:            b,
-		libPath:      cfg.LibPath,
+		libPath:      source,
+		libHash:      libHash,
 		modelDir:     cfg.ModelsDir,
 		fingerprint:  fpPaths,
 		closeTimeout: closeWait,
@@ -356,7 +417,7 @@ func (s *Service) Fingerprint() (string, error) {
 	if s == nil {
 		return "", errors.New("nil mili service")
 	}
-	return fingerprintFiles(s.fingerprint)
+	return fingerprintWithLib(s.libHash, s.fingerprint)
 }
 
 func mapNativeError(rc int32, msg string) *Error {

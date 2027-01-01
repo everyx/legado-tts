@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/everyx/legado-tts/internal/mili"
 )
 
 func isolateFlags(t *testing.T) {
@@ -19,7 +22,7 @@ func isolateFlags(t *testing.T) {
 		"LISTEN_ADDR", "DEFAULT_VOICE", "PROXY", "MAX_TEXT_RUNES", "CHUNK_BYTES",
 		"CHUNK_MAX_RUNES", "MAX_CONCURRENCY", "CHUNK_CONCURRENCY", "QUEUE_TIMEOUT",
 		"CHUNK_TIMEOUT", "RETRY_BUDGET", "DIAL_TIMEOUT", "VOICE_CACHE_TTL", "CACHE_DIR", "CACHE_MAX_MB", "AUTH_TOKEN",
-		"MILI_LIB_PATH", "MILI_MODELS_DIR", "MILI_USER_DICT_ZH", "MILI_USER_DICT_EN", "MILI_THREADS",
+		"MILI_ENABLED", "MILI_LIB_PATH", "MILI_MODELS_DIR", "MILI_USER_DICT_ZH", "MILI_USER_DICT_EN", "MILI_THREADS",
 		"MILI_MAX_CONCURRENCY", "MILI_TIMEOUT", "MILI_MAX_ATTEMPTS", "MILI_MAX_TEXT_RUNES",
 	} {
 		t.Setenv(k, "")
@@ -51,8 +54,8 @@ func TestParseConfigDefaults(t *testing.T) {
 	if cfg.RetryBudget != 45*time.Second {
 		t.Fatalf("default retry-budget=%v, want 45s", cfg.RetryBudget)
 	}
-	if cfg.MiliEnabled || cfg.MiliLibPath != "" || cfg.MiliModelsDir != "" {
-		t.Fatalf("mili should be disabled by default: %+v", cfg)
+	if cfg.MiliLibPath != "" || cfg.MiliModelsDir != "" {
+		t.Fatalf("mili should be unconfigured by default: %+v", cfg)
 	}
 	if cfg.MiliThreads != 2 || cfg.MiliMaxConcurrency != 1 || cfg.MiliTimeout != 60*time.Second || cfg.MiliMaxAttempts != 1 || cfg.MiliMaxTextRunes != 2000 {
 		t.Fatalf("unexpected mili defaults: %+v", cfg)
@@ -77,8 +80,6 @@ func TestParseConfigMiliStrictEnvAndValidation(t *testing.T) {
 	}
 
 	badArgs := [][]string{
-		{"--mili-lib-path=/tmp/x.so"},
-		{"--mili-models-dir=/tmp/models"},
 		{"--mili-threads=0", "--mili-lib-path=/x", "--mili-models-dir=/m"},
 		{"--mili-threads=65", "--mili-lib-path=/x", "--mili-models-dir=/m"},
 		{"--mili-max-concurrency=0"},
@@ -86,7 +87,6 @@ func TestParseConfigMiliStrictEnvAndValidation(t *testing.T) {
 		{"--mili-max-attempts=0"},
 		{"--mili-max-attempts=9"},
 		{"--mili-max-text-runes=0"},
-		{"--default-voice=mili-suqing"},
 		{"--default-voice=MILI-suqing", "--mili-lib-path=/x", "--mili-models-dir=/m"},
 	}
 	for _, args := range badArgs {
@@ -107,8 +107,132 @@ func TestParseConfigMiliStrictEnvAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.MiliEnabled || cfg.MiliThreads != 4 || cfg.MiliMaxConcurrency != 2 || cfg.MiliTimeout != 90*time.Second || cfg.MiliMaxAttempts != 3 || cfg.MiliMaxTextRunes != 3000 {
+	if cfg.MiliThreads != 4 || cfg.MiliMaxConcurrency != 2 || cfg.MiliTimeout != 90*time.Second || cfg.MiliMaxAttempts != 3 || cfg.MiliMaxTextRunes != 3000 {
 		t.Fatalf("mili flags unexpected: %+v", cfg)
+	}
+}
+
+func TestParseConfigMiliPartialPathsAllowed(t *testing.T) {
+	cfg, err := parseWithArgs(t, "--mili-lib-path=/tmp/libmili.so")
+	if err != nil {
+		t.Fatalf("lib path alone should parse: %v", err)
+	}
+	if cfg.MiliLibPath != "/tmp/libmili.so" {
+		t.Fatalf("mili lib path=%q", cfg.MiliLibPath)
+	}
+	cfg, err = parseWithArgs(t, "--mili-models-dir=/tmp/models")
+	if err != nil {
+		t.Fatalf("models dir alone should parse: %v", err)
+	}
+	if cfg.MiliModelsDir != "/tmp/models" {
+		t.Fatalf("mili models dir=%q", cfg.MiliModelsDir)
+	}
+	cfg, err = parseWithArgs(t, "--default-voice=mili-suqing")
+	if err != nil {
+		t.Fatalf("default mili voice should parse before resolving runtime deps: %v", err)
+	}
+	if cfg.DefaultVoice != "mili-suqing" {
+		t.Fatalf("default voice=%q", cfg.DefaultVoice)
+	}
+}
+
+func TestDownloadMiliModelsRejectsExtraArgs(t *testing.T) {
+	if err := runDownloadMiliModels([]string{"extra"}); err == nil {
+		t.Fatal("extra positional argument should fail")
+	}
+}
+
+func TestResolveDownloadModelsDir(t *testing.T) {
+	t.Setenv("MILI_MODELS_DIR", "")
+	if got := resolveDownloadModelsDir(""); got != mili.DefaultModelsDir {
+		t.Fatalf("default download dir=%q", got)
+	}
+	t.Setenv("MILI_MODELS_DIR", "/env-models")
+	if got := resolveDownloadModelsDir(""); got != "/env-models" {
+		t.Fatalf("env download dir=%q", got)
+	}
+	if got := resolveDownloadModelsDir("/flag-models"); got != "/flag-models" {
+		t.Fatalf("flag download dir=%q", got)
+	}
+}
+
+func TestParseConfigMiliEnabledMode(t *testing.T) {
+	for _, mode := range []string{"auto", "on", "off"} {
+		cfg, err := parseWithArgs(t, "--mili-enabled="+mode)
+		if err != nil {
+			t.Fatalf("mode %s: %v", mode, err)
+		}
+		if cfg.MiliMode != mode {
+			t.Fatalf("mode got %q want %q", cfg.MiliMode, mode)
+		}
+	}
+	if _, err := parseWithArgs(t, "--mili-enabled=maybe"); err == nil {
+		t.Fatal("invalid mili-enabled should fail")
+	}
+}
+
+type fakeMiliResolvers struct {
+	libErr    error
+	modelsErr error
+}
+
+func (f fakeMiliResolvers) resolvers() miliResolvers {
+	return miliResolvers{
+		resolveLibrary: func(explicit string) (string, error) {
+			if f.libErr != nil {
+				return "", f.libErr
+			}
+			if explicit != "" {
+				return explicit, nil
+			}
+			return mili.SystemLibraryName, nil
+		},
+		resolveModelsDir: func(explicit string) string {
+			if explicit != "" {
+				return explicit
+			}
+			return mili.DefaultModelsDir
+		},
+		verifyModels: func(string) error { return f.modelsErr },
+	}
+}
+
+func TestResolveMiliRuntimeTruthTable(t *testing.T) {
+	libMissing := mili.ErrLibraryNotFound
+	modelsMissing := errors.New("missing models")
+	cases := []struct {
+		name       string
+		cfg        config
+		libErr     error
+		modelsErr  error
+		wantEnable bool
+		wantErr    bool
+	}{
+		{"auto defaults missing both", config{MiliMode: "auto", DefaultVoice: "edge"}, libMissing, modelsMissing, false, false},
+		{"auto systems lib missing models ok", config{MiliMode: "auto", DefaultVoice: "edge"}, libMissing, nil, false, false},
+		{"auto lib ok models missing", config{MiliMode: "auto", DefaultVoice: "edge"}, nil, modelsMissing, false, false},
+		{"auto both ok", config{MiliMode: "auto", DefaultVoice: "edge"}, nil, nil, true, false},
+		{"auto explicit lib invalid", config{MiliMode: "auto", DefaultVoice: "edge", MiliLibPath: "/bad.so"}, errors.New("missing explicit"), nil, false, true},
+		{"auto explicit models invalid", config{MiliMode: "auto", DefaultVoice: "edge", MiliModelsDir: "/bad"}, libMissing, modelsMissing, false, true},
+		{"auto explicit models no lib", config{MiliMode: "auto", DefaultVoice: "edge", MiliModelsDir: "/models"}, libMissing, nil, false, true},
+		{"auto explicit lib models missing", config{MiliMode: "auto", DefaultVoice: "edge", MiliLibPath: "/lib.so"}, nil, modelsMissing, false, true},
+		{"on missing dependencies", config{MiliMode: "on", DefaultVoice: "edge"}, libMissing, nil, false, true},
+		{"on both ok", config{MiliMode: "on", DefaultVoice: "edge"}, nil, nil, true, false},
+		{"off both ok", config{MiliMode: "off", DefaultVoice: "edge"}, nil, nil, false, false},
+		{"off mili default voice", config{MiliMode: "off", DefaultVoice: "mili-suqing"}, nil, nil, false, true},
+		{"auto mili default voice disabled", config{MiliMode: "auto", DefaultVoice: "mili-suqing"}, libMissing, nil, false, true},
+		{"auto mili default voice enabled", config{MiliMode: "auto", DefaultVoice: "mili-suqing"}, nil, nil, true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rt, err := resolveMiliRuntime(c.cfg, fakeMiliResolvers{libErr: c.libErr, modelsErr: c.modelsErr}.resolvers())
+			if (err != nil) != c.wantErr {
+				t.Fatalf("err=%v wantErr=%v", err, c.wantErr)
+			}
+			if rt.Enabled != c.wantEnable {
+				t.Fatalf("enabled=%v want %v", rt.Enabled, c.wantEnable)
+			}
+		})
 	}
 }
 

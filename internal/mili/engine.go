@@ -12,6 +12,29 @@ import (
 // VoicePrefix is the legado-facing voice namespace for the mili engine.
 const VoicePrefix = "mili-"
 
+// SystemLibraryName is the bare soname handed to the OS dynamic loader when MILI_LIB_PATH
+// is not set.
+const SystemLibraryName = "libmili_ffi.so"
+
+// ErrLibraryNotFound means no explicit or system-loader libmili_ffi.so is available.
+var ErrLibraryNotFound = errors.New("mili 原生库未找到")
+
+// parseMapsLibraryPath extracts a mapped shared library path from /proc/self/maps content.
+func parseMapsLibraryPath(maps, libraryName string) string {
+	for _, line := range strings.Split(maps, "\n") {
+		idx := strings.IndexByte(line, '/')
+		if idx < 0 {
+			continue
+		}
+		path := strings.TrimSpace(line[idx:])
+		path = strings.TrimSuffix(path, " (deleted)")
+		if strings.HasSuffix(path, "/"+libraryName) {
+			return path
+		}
+	}
+	return ""
+}
+
 // RequiredVoices are the three bundled mili voices that must be present in the loaded engine.
 var RequiredVoices = []string{"suqing", "linxi", "luchuan"}
 
