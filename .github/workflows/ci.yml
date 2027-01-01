@@ -29,6 +29,7 @@ jobs:
       - run: CGO_ENABLED=0 go test ./internal/mili
       - run: MILI_REAL_LIB=$PWD/mili-ffi/target/release/libmili_ffi.so MILI_TEST_MODELS_DIR=/tmp/mili-models go test ./internal/mili -run RealEngineSmoke -v
       - run: go build -trimpath -o /tmp/legado-tts .
+      - run: /tmp/legado-tts download-mili-models --models-dir /tmp/mili-download-smoke
 
   docker:
     runs-on: ubuntu-latest
@@ -54,8 +55,6 @@ jobs:
           set -euo pipefail
           docker rm -f tts-smoke-amd64 >/dev/null 2>&1 || true
           docker run -d --name tts-smoke-amd64 -p 18080:8080 \
-            -e MILI_LIB_PATH=/usr/local/lib/mili/libmili_ffi.so \
-            -e MILI_MODELS_DIR=/models/mili \
             -e CACHE_DIR=/cache \
             legado-tts:test-amd64
           trap 'docker logs tts-smoke-amd64 >&2 || true; docker rm -f tts-smoke-amd64 >/dev/null 2>&1 || true' EXIT
@@ -87,6 +86,31 @@ jobs:
           print('amd64 smoke ok', voice, len(body))
           PY
           done
+      - name: Negative container smoke (missing models / MILI_ENABLED=off)
+        run: |
+          set -euo pipefail
+          wait_health() {
+            local port="$1" file="$2"
+            for i in $(seq 1 30); do
+              if curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" > "$file" 2>/dev/null; then return 0; fi
+              sleep 1
+            done
+            return 1
+          }
+          docker rm -f tts-neg-models tts-neg-off >/dev/null 2>&1 || true
+          docker run -d --name tts-neg-models -w /tmp -p 18087:8080 legado-tts:test-amd64
+          docker run -d --name tts-neg-off -e MILI_ENABLED=off -p 18088:8080 legado-tts:test-amd64
+          trap 'docker logs tts-neg-models >&2 || true; docker logs tts-neg-off >&2 || true; docker rm -f tts-neg-models tts-neg-off >/dev/null 2>&1 || true' EXIT
+          wait_health 18087 /tmp/health-neg-models.json
+          wait_health 18088 /tmp/health-neg-off.json
+          python3 - <<'PY'
+          import json
+          for path in ('/tmp/health-neg-models.json', '/tmp/health-neg-off.json'):
+              h = json.load(open(path))
+              assert h['mili']['enabled'] is False, (path, h)
+              assert h['mili']['ready'] is False, (path, h)
+          print('negative smoke ok')
+          PY
       - name: Build arm64 image
         uses: docker/build-push-action@v7
         with:
@@ -103,8 +127,6 @@ jobs:
           set -euo pipefail
           docker rm -f tts-smoke-arm64 >/dev/null 2>&1 || true
           docker run -d --platform linux/arm64 --name tts-smoke-arm64 -p 18081:8080 \
-            -e MILI_LIB_PATH=/usr/local/lib/mili/libmili_ffi.so \
-            -e MILI_MODELS_DIR=/models/mili \
             -e CACHE_DIR=/cache \
             legado-tts:test-arm64
           trap 'docker logs tts-smoke-arm64 >&2 || true; docker rm -f tts-smoke-arm64 >/dev/null 2>&1 || true' EXIT

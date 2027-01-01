@@ -26,11 +26,14 @@ http://HOST:8080/tts?text={{encodeURIComponent(speakText)}}&voice=mili-suqing&sp
 - mili 只输出 `audio/wav`，`format` 省略或 `wav`；不支持 `mp3/mp3-hq/webm`，也不支持非零 `volume`/`pitch`（返回 400）；默认 `speed` 范围仍按全局截到 0.5x–2x。
 - Legado 的 `HttpTTS.contentType` 必须能匹配 `audio/wav`（留空、`audio/wav` 或 `audio/.*`）。已有 Edge 源若写死 `audio/mpeg`，请**单独建一个 mili 源**，或把该正则改成 `audio/(mpeg|wav)`。
 - `stream=1` 对 mili 仍返回**完整 WAV + 精确 `Content-Length`**（不 chunked），避免 WAV 多段/流式头问题；Edge 的 `stream=1` 行为保持不变。
-- 启用方式：容器镜像已包含 `libmili_ffi.so` 与 `/models/mili`，启动时加环境变量：
-  ```bash
-  -e MILI_LIB_PATH=/usr/local/lib/mili/libmili_ffi.so -e MILI_MODELS_DIR=/models/mili
-  ```
-  可选：`MILI_USER_DICT_ZH`、`MILI_USER_DICT_EN`、`MILI_THREADS`(2，Rust 内部分句线程)、`MILI_MAX_CONCURRENCY`(1，请求级并发；与 `MILI_THREADS` 同时调大会按乘积开线程，小主机建议保持默认)、`MILI_TIMEOUT`(60s)、`MILI_MAX_ATTEMPTS`(1)、`MILI_MAX_TEXT_RUNES`(2000，实际取它与 `MAX_TEXT_RUNES` 的较小值)。未配置 `MILI_LIB_PATH`/`MILI_MODELS_DIR` 时 mili 关闭、行为与之前一致。
+- **模型下载命令**：`./legado-tts download-mili-models [--models-dir DIR]`（或 `-d DIR`）下载并校验 trunk/yomi/3 个 film 及 LICENSE/NOTICE；目录优先级为 `--models-dir`/`-d` > `MILI_MODELS_DIR` > `./models/mili`。重复执行会跳过已通过 SHA256 的文件；也可继续使用 `scripts/fetch-mili-models.sh`。官方镜像内模型为只读，容器里跑下载命令需挂载可写目录或改 `--models-dir`。
+- **原生库与默认启用**：官方镜像把 `libmili_ffi.so` 安装到系统库路径 `/usr/local/lib/libmili_ffi.so` 并执行 `ldconfig`，模型文件放在 `/app/models/mili`，镜像 `WORKDIR /app`，默认目录即 `./models/mili`。因此**官方镜像不需要设置 `MILI_LIB_PATH` 或 `MILI_MODELS_DIR`**，系统动态加载器找到库且模型校验通过时 mili 自动启用。
+  - 模型目录只有两条规则：显式 `MILI_MODELS_DIR`/`--mili-models-dir`（或下载命令的 `--models-dir`）优先，否则固定 `./models/mili`（相对进程当前目录）；没有其他系统目录 fallback。默认模型缺失/校验失败时 `auto` 模式禁用 mili 并在日志给出 `lib_err`/`models_err` 原因与下载提示；显式指定的目录不完整/校验失败时启动报错。
+  - **开关**：`MILI_ENABLED=auto|on|off`（flag `--mili-enabled`）：`auto`（默认）按库+模型可用性自动启用或降级；`on` 要求依赖齐全否则启动报错；`off` 强制禁用（不再探测库/模型，`DEFAULT_VOICE=mili-*` 时报错）。
+  - 原生库只有两条规则：显式 `MILI_LIB_PATH` 优先；否则直接交给系统动态加载器 `dlopen("libmili_ffi.so")`（走 `LD_LIBRARY_PATH`、`/etc/ld.so.cache` 和系统默认库目录）。不再内嵌 `.so`，也不维护额外的 `/usr/local/lib/mili` 等项目自定义搜索路径。
+  - 源码构建：`go build -o legado-tts .`；运行前把 `mili-ffi/target/release/libmili_ffi.so` 安装到系统库路径（如 `cp ... /usr/local/lib/ && ldconfig`）、用 `LD_LIBRARY_PATH` 指向它，或显式设置 `MILI_LIB_PATH`。
+  - 不把 `.so` 写入 `/tmp`、不做 memfd/嵌入临时副本，内存只包含系统动态加载器映射的外部 `.so` 代码页；升级 `.so` 后重新 `ldconfig` 或替换文件即可，缓存指纹按 `/proc/self/maps` 中实际库路径重算；若无法从 `/proc/self/maps` 定位/哈希系统库则启动报错（不会静默复用旧缓存 namespace）。
+  可选环境变量：`MILI_ENABLED`(auto)、`MILI_USER_DICT_ZH`、`MILI_USER_DICT_EN`、`MILI_THREADS`(2，Rust 内部分句线程)、`MILI_MAX_CONCURRENCY`(1，请求级并发；与 `MILI_THREADS` 同时调大会按乘积开线程，小主机建议保持默认)、`MILI_TIMEOUT`(60s)、`MILI_MAX_ATTEMPTS`(1)、`MILI_MAX_TEXT_RUNES`(2000，实际取它与 `MAX_TEXT_RUNES` 的较小值)。
 
 **长文本（POST，URL 选项）**，绕过 GET URL 长度限制，加 `"stream":1` 边合成边播放（首字节更早，无需等整段合成完）：
 
@@ -47,6 +50,20 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 ### 语速说明
 
 legado 的 `speakSpeed` 范围 5–50（10 = 1.0x）。服务端映射 `rate = (speed-10)*10%`，但微软接口实际只生效 **0.5x–2x**（0.5x 以下、2x 以上被截断），所以 legado 滑条调到 2x 以上效果不变，不会报错。
+
+### 从旧版 mili 镜像/配置迁移
+
+本版本（相对上一版 mili 集成）调整了官方镜像内路径和自动启用语义：
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| 原生库 | `/usr/local/lib/mili/libmili_ffi.so`（需 `MILI_LIB_PATH`） | `/usr/local/lib/libmili_ffi.so`（`ldconfig` 收录，系统加载器自动找到） |
+| 模型目录 | `/models/mili`（需 `MILI_MODELS_DIR`） | `/app/models/mili`（`WORKDIR /app`，默认 `./models/mili`） |
+| 启用方式 | 两个 env 都设置才启用 | 默认 `MILI_ENABLED=auto` 自动启用/降级；可用 `on`/`off` 显式控制 |
+
+- 若旧 compose/systemd 里写死了 `MILI_LIB_PATH=/usr/local/lib/mili/...` 或 `MILI_MODELS_DIR=/models/mili`，升级后请删掉（用新默认）或改成新路径；旧路径不存在会在显式配置时启动报错。
+- 旧版挂在 `/models/mili` 的模型卷需改挂到 `/app/models/mili`；否则会使用镜像内置模型或按默认目录缺失降级。
+- mili 缓存 namespace 加入库哈希格式，升级后旧 mili 磁盘缓存条目自然失效，首次请求会重新合成（Edge 缓存不受影响）。
 
 ## 接口
 
@@ -93,7 +110,7 @@ docker run -d --name legado-tts -p 8080:8080 \
 
 命中缓存的响应带 `X-Cache: HIT`（流式请求命中缓存时回退为带 `Content-Length` 的完整响应）；合成失败不写缓存。缓存临时文件使用唯一名后原子替换，同 key 并发写不交错。
 
-配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(500)、`MAX_CONCURRENCY`(1)、`CHUNK_CONCURRENCY`(1)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`RETRY_BUDGET`(45s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`；mili 相关：`MILI_LIB_PATH`、`MILI_MODELS_DIR`、`MILI_USER_DICT_ZH`、`MILI_USER_DICT_EN`、`MILI_THREADS`(2)、`MILI_MAX_CONCURRENCY`(1)、`MILI_TIMEOUT`(60s)、`MILI_MAX_ATTEMPTS`(1)、`MILI_MAX_TEXT_RUNES`(2000)。
+配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(500)、`MAX_CONCURRENCY`(1)、`CHUNK_CONCURRENCY`(1)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`RETRY_BUDGET`(45s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`；mili 相关（均可选，通常无需设置）：`MILI_ENABLED`(auto)、`MILI_LIB_PATH`、`MILI_MODELS_DIR`、`MILI_USER_DICT_ZH`、`MILI_USER_DICT_EN`、`MILI_THREADS`(2)、`MILI_MAX_CONCURRENCY`(1)、`MILI_TIMEOUT`(60s)、`MILI_MAX_ATTEMPTS`(1)、`MILI_MAX_TEXT_RUNES`(2000)。
 
 ### mili 缓存与限制
 
@@ -125,11 +142,14 @@ cargo test --locked --release --manifest-path mili-ffi/Cargo.toml
 REAL_EDGE=1 go test ./internal/tts -run RealEdge -v
 MILI_REAL_LIB=$PWD/mili-ffi/target/release/libmili_ffi.so \
 MILI_TEST_MODELS_DIR=/path/to/models go test ./internal/mili -run RealEngineSmoke -v
-MILI_LIB_PATH=$PWD/mili-ffi/target/release/libmili_ffi.so \
-MILI_MODELS_DIR=/path/to/models ./legado-tts   # 模型目录由 scripts/fetch-mili-models.sh 生成
+go run . download-mili-models --models-dir /path/to/models
+go build -o legado-tts .
+# 或把 .so 安装到系统库路径并 ldconfig，或设置 MILI_LIB_PATH
+LD_LIBRARY_PATH=$PWD/mili-ffi/target/release \
+  MILI_MODELS_DIR=/path/to/models ./legado-tts
 ```
 
-发版走 Conventional Commits + release-please：合并 release PR 后自动打 tag/生成 CHANGELOG，并由 GitHub Actions 构建多架构镜像推送到 GHCR。CI（`.github/workflows/ci.yml`）在 push 与 PR 上跑 Rust `cargo build/test`（含下载校验模型后的真实模型 smoke）、`go vet`、`go test -race`、`CGO_ENABLED=0 go test ./internal/mili`、真实 `.so` Go smoke，以及 amd64/arm64 容器 smoke（启用 mili，三音色校验 WAV 与精确 Content-Length）。
+发版走 Conventional Commits + release-please：合并 release PR 后自动打 tag/生成 CHANGELOG，并由 GitHub Actions 构建多架构镜像推送到 GHCR。CI（`.github/workflows/ci.yml`）在 push 与 PR 上跑 Rust `cargo build/test`（含下载校验模型后的真实模型 smoke）、`go vet`、`go test -race`、`CGO_ENABLED=0 go test ./internal/mili`、真实 `.so` Go smoke、`download-mili-models` 命令 smoke，以及 amd64/arm64 容器 smoke（不设 `MILI_*` 环境变量，验证镜像内系统库路径 + 默认模型目录自动启用，三音色校验 WAV 与精确 Content-Length；另有缺失模型降级、`MILI_ENABLED=off` 负路径 smoke）。
 
 依赖的 edge-tts-go 补丁在 fork `github.com/everyx/edge-tts-go` 的 `feat/context-timeout` 分支（`go.mod` 通过 `replace` 指向该提交），补丁说明见下：
 

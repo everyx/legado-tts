@@ -42,7 +42,7 @@ RUN set -eu; \
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS models
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY scripts/fetch-mili-models.sh /tmp/fetch-mili-models.sh
-RUN chmod +x /tmp/fetch-mili-models.sh && /tmp/fetch-mili-models.sh /models/mili
+RUN chmod +x /tmp/fetch-mili-models.sh && /tmp/fetch-mili-models.sh /mili-models
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS build
 ARG TARGETOS
@@ -63,13 +63,15 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -g 65532 nonroot && useradd -u 65532 -g 65532 -M -s /usr/sbin/nologin nonroot && \
-    mkdir -p /usr/local/lib/mili /models/mili /cache /usr/share/doc/legado-tts && chown 65532:65532 /cache
+    mkdir -p /app/models/mili /cache /usr/share/doc/legado-tts && chown 65532:65532 /cache
 COPY --from=build /out/legado-tts /usr/local/bin/legado-tts
-COPY --from=mili-build /out/libmili_ffi.so /usr/local/lib/mili/libmili_ffi.so
-COPY --from=models /models/mili /models/mili
+COPY --from=mili-build /out/libmili_ffi.so /usr/local/lib/libmili_ffi.so
+RUN ldconfig
+COPY --from=models /mili-models /app/models/mili
 COPY mili-ffi/LICENSE /usr/share/doc/legado-tts/mili-tts-LICENSE
 COPY mili-ffi/NOTICE /usr/share/doc/legado-tts/mili-tts-NOTICE
 COPY mili-ffi/chibi-NOTICE /usr/share/doc/legado-tts/chibi-tts-NOTICE
+WORKDIR /app
 EXPOSE 8080
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/legado-tts"]
