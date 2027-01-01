@@ -1,3 +1,5 @@
+github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
+github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
 github.com/everyx/edge-tts-go v0.0.3-0.20261224113440-831e9e983b0e h1:jkFQYtbe9Bj+BknQYcesXLnZRql1zgRs/NpnN9qHJHo=
 github.com/everyx/edge-tts-go v0.0.3-0.20261224113440-831e9e983b0e/go.mod h1:4dpkYsGVS716Dz2bA9ZLqHvF8Fx5t5WKrHpeCEtf094=
 github.com/go-resty/resty/v2 v2.12.0 h1:rsVL8P90LFvkUYq/V5BTVe203WfRIU4gvcf+yfzJzGA=
