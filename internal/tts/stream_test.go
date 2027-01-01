@@ -102,8 +102,8 @@ func TestSynthesizeStreamStripsID3AndValidatesSplitPrefix(t *testing.T) {
 	if !bytes.Equal(out.Bytes(), frame) {
 		t.Fatalf("ID3 not stripped in streaming: % x", out.Bytes())
 	}
-	if got := f.texts[0]; got != "a &amp; b" {
-		t.Fatalf("text not escaped: %q", got)
+	if got := f.texts[0]; got != "a & b" {
+		t.Fatalf("plain text not passed: %q", got)
 	}
 }
 

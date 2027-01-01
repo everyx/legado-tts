@@ -29,6 +29,8 @@ type Config struct {
 	QueueTimeout     time.Duration
 	ChunkTimeout     time.Duration
 	RetryBudget      time.Duration
+	MaxAttempts      int    // 每段最大尝试次数；<=0 时使用默认值 8
+	CacheNamespace   string // 非空时纳入缓存 key（引擎/模型指纹隔离）
 	Cache            Cache
 	Logger           *slog.Logger
 
@@ -99,6 +101,21 @@ func New(cfg Config, streamer Streamer) *Synthesizer {
 	}
 }
 
+func (s *Synthesizer) validCachedAudio(format string, data []byte) bool {
+	if format != FormatWAV {
+		return true
+	}
+	_, err := PrepareWAV(data)
+	return err == nil
+}
+
+func (s *Synthesizer) maxAttempts() int {
+	if s.cfg.MaxAttempts > 0 {
+		return s.cfg.MaxAttempts
+	}
+	return maxChunkAttempts
+}
+
 // Stats 返回当前并发状态。
 func (s *Synthesizer) Stats() Stats {
 	var flights, waiters int
@@ -131,7 +148,7 @@ func shortKey(key string) string {
 func (s *Synthesizer) RequestKey(text string, p Params) string {
 	text = strings.TrimSpace(text)
 	cleaned := CleanText(text)
-	return shortKey(cacheKey(p, s.cfg.ChunkBytes, s.cfg.ChunkMaxRunes, cleaned))
+	return shortKey(cacheKeyWithNamespace(p, s.cfg.ChunkBytes, s.cfg.ChunkMaxRunes, s.cfg.CacheNamespace, cleaned))
 }
 
 func (s *Synthesizer) chunkMeta(prep prepared, p Params, idx int) chunkLogMeta {
@@ -167,7 +184,7 @@ func (s *Synthesizer) prepare(text string, p Params) (prepared, error) {
 		return prepared{}, errBad("webm 不支持长文本（会产生多段无法拼接），请用 mp3 或缩短文本")
 	}
 	prep := prepared{chunks: chunks, cleaned: cleaned, runes: runes}
-	prep.key = cacheKey(p, s.cfg.ChunkBytes, s.cfg.ChunkMaxRunes, cleaned)
+	prep.key = cacheKeyWithNamespace(p, s.cfg.ChunkBytes, s.cfg.ChunkMaxRunes, s.cfg.CacheNamespace, cleaned)
 	return prep, nil
 }
 
@@ -178,7 +195,7 @@ func (s *Synthesizer) Synthesize(ctx context.Context, text string, p Params) (Re
 		return Result{}, err
 	}
 
-	if data, ok := s.safeCacheGet(prep.key); ok {
+	if data, ok := s.safeCacheGet(prep.key); ok && s.validCachedAudio(p.Format, data) {
 		return Result{Audio: data, ContentType: p.ContentType(), EffectiveRate: p.Rate, CacheHit: true, Chunks: len(prep.chunks)}, nil
 	}
 	if f := s.joinFlight(ctx, prep, p, false); f != nil {
@@ -201,11 +218,40 @@ func (s *Synthesizer) Synthesize(ctx context.Context, text string, p Params) (Re
 }
 
 // runBuffered 顺序合成所有段并写入 dst（整段缓冲路径与 flight 共用）。
+// WAV 需要合并多段 PCM 并重写单一 RIFF 头；MP3/WebM 按段直接拼接。
 func (s *Synthesizer) runBuffered(ctx context.Context, prep prepared, p Params, dst io.Writer, budget *retryBudget) error {
-	isMP3 := p.Format != FormatWebM
+	if p.Format == FormatWAV {
+		var pcm bytes.Buffer
+		for i, chunk := range prep.chunks {
+			state := &chunkRetryState{}
+			data, err := s.synthOne(ctx, chunk, p, p.Format, true, budget, state, s.chunkMeta(prep, p, i))
+			if err != nil {
+				return err
+			}
+			part, err := PrepareWAV(data)
+			if err != nil {
+				return err
+			}
+			if err := writeAll(&pcm, part); err != nil {
+				return normalizeWriteError(ctx, err)
+			}
+			s.log.Debug("chunk synthesized", "index", i, "bytes", len(data))
+		}
+		header, err := wavHeader(pcm.Len())
+		if err != nil {
+			return err
+		}
+		if err := writeAll(dst, header); err != nil {
+			return normalizeWriteError(ctx, err)
+		}
+		if err := writeAll(dst, pcm.Bytes()); err != nil {
+			return normalizeWriteError(ctx, err)
+		}
+		return nil
+	}
 	for i, chunk := range prep.chunks {
 		state := &chunkRetryState{}
-		data, err := s.synthOne(ctx, chunk, p, isMP3, true, budget, state, s.chunkMeta(prep, p, i))
+		data, err := s.synthOne(ctx, chunk, p, p.Format, true, budget, state, s.chunkMeta(prep, p, i))
 		if err != nil {
 			return err
 		}
@@ -219,7 +265,6 @@ func (s *Synthesizer) runBuffered(ctx context.Context, prep prepared, p Params, 
 
 // runStream 流式写出所有段（串行或预取流水线；直写与 flight 共用）。
 func (s *Synthesizer) runStream(ctx context.Context, prep prepared, p Params, dst io.Writer, budget *retryBudget) error {
-	isMP3 := p.Format != FormatWebM
 	// 流式时第 1 段占 1 个全局名额，预取 worker 数 = min(ChunkConcurrency-1, MaxConcurrency-1)
 	streamWorkers := s.cfg.ChunkConcurrency - 1
 	if streamWorkers > s.cfg.MaxConcurrency-1 {
@@ -228,22 +273,21 @@ func (s *Synthesizer) runStream(ctx context.Context, prep prepared, p Params, ds
 	if len(prep.chunks) == 1 || streamWorkers < 1 {
 		for i, chunk := range prep.chunks {
 			state := &chunkRetryState{}
-			if err := s.streamChunk(ctx, EscapeSSML(chunk), p, dst, isMP3, budget, state, s.chunkMeta(prep, p, i)); err != nil {
+			if err := s.streamChunk(ctx, chunk, p, dst, p.Format, budget, state, s.chunkMeta(prep, p, i)); err != nil {
 				return err
 			}
 			s.log.Debug("chunk streamed", "index", i)
 		}
 		return nil
 	}
-	return s.streamChunksPipelined(ctx, prep, p, dst, isMP3, streamWorkers, budget)
+	return s.streamChunksPipelined(ctx, prep, p, dst, p.Format, streamWorkers, budget)
 }
 
 // synthOne 合成并校验单段（整段缓冲）。
-func (s *Synthesizer) synthOne(ctx context.Context, chunk string, p Params, isMP3, retryBusy bool, budget *retryBudget, state *chunkRetryState, meta chunkLogMeta) ([]byte, error) {
-	ssml := EscapeSSML(chunk)
+func (s *Synthesizer) synthOne(ctx context.Context, chunk string, p Params, format string, retryBusy bool, budget *retryBudget, state *chunkRetryState, meta chunkLogMeta) ([]byte, error) {
 	var out []byte
 	err := s.runChunkAttempts(ctx, budget, state, retryBusy, meta, func(parent, attemptCtx context.Context, allowance time.Duration) (bool, bool, *Error) {
-		_, truncated, data, e := s.bufferedAttempt(parent, attemptCtx, ssml, p, isMP3)
+		_, truncated, data, e := s.bufferedAttempt(parent, attemptCtx, chunk, p, format)
 		if e == nil {
 			out = data
 		}
@@ -259,12 +303,29 @@ func (s *Synthesizer) synthOne(ctx context.Context, chunk string, p Params, isMP
 // 命中缓存时不写 w，而是通过 StreamResult.Cached 返回整段音频。
 // 若在已向 w 写出数据后失败，返回错误，调用方应中断连接而不是补一个正常结束。
 func (s *Synthesizer) SynthesizeStream(ctx context.Context, text string, p Params, w io.Writer) (StreamResult, error) {
+	// WAV 需要单文件 RIFF 头，必须整段合并后一次写出；HTTP 层对 mili 走 Synthesize，
+	// 这里委托缓冲路径保证任何直调方也不会得到多个 WAV 头拼接的坏音频。
+	if p.Format == FormatWAV {
+		res, err := s.Synthesize(ctx, text, p)
+		if err != nil {
+			return StreamResult{}, err
+		}
+		sr := StreamResult{ContentType: res.ContentType, EffectiveRate: res.EffectiveRate, CacheHit: res.CacheHit, Chunks: res.Chunks}
+		if res.CacheHit {
+			sr.Cached = res.Audio
+			return sr, nil
+		}
+		if err := writeAll(w, res.Audio); err != nil {
+			return StreamResult{}, normalizeWriteError(ctx, err)
+		}
+		return sr, nil
+	}
 	prep, err := s.prepare(text, p)
 	if err != nil {
 		return StreamResult{}, err
 	}
 	res := StreamResult{ContentType: p.ContentType(), EffectiveRate: p.Rate, Chunks: len(prep.chunks)}
-	if data, ok := s.safeCacheGet(prep.key); ok {
+	if data, ok := s.safeCacheGet(prep.key); ok && s.validCachedAudio(p.Format, data) {
 		res.CacheHit = true
 		res.Cached = data
 		return res, nil
@@ -299,7 +360,7 @@ func (s *Synthesizer) SynthesizeStream(ctx context.Context, text string, p Param
 // 保证第 1 段先拿到全局并发名额。预取按索引顺序投放（feeder 先取窗口令牌再启动该段 goroutine），
 // 窗口大小 = workers（主循环消费完第 i 段后归还令牌），既避免提前合成整段，也保证不会乱序自锁。
 // 任一段失败会取消其余在途段并优先返回真实错误。
-func (s *Synthesizer) streamChunksPipelined(ctx context.Context, prep prepared, p Params, dst io.Writer, isMP3 bool, workers int, budget *retryBudget) error {
+func (s *Synthesizer) streamChunksPipelined(ctx context.Context, prep prepared, p Params, dst io.Writer, format string, workers int, budget *retryBudget) error {
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -378,14 +439,14 @@ func (s *Synthesizer) streamChunksPipelined(ctx context.Context, prep prepared, 
 					}
 					resCh[idx] <- chunkResult{data: data, err: err, state: state}
 				}()
-				data, err = s.synthOne(pctx, chunks[idx], p, isMP3, false, budget, state, meta)
+				data, err = s.synthOne(pctx, chunks[idx], p, format, false, budget, state, meta)
 			}()
 		}
 	}()
 
 	chunk0Out := &firstWriteSignal{w: dst, ch: firstByte}
 	state0 := &chunkRetryState{}
-	streamErr := s.streamChunk(pctx, EscapeSSML(chunks[0]), p, chunk0Out, isMP3, budget, state0, s.chunkMeta(prep, p, 0))
+	streamErr := s.streamChunk(pctx, chunks[0], p, chunk0Out, format, budget, state0, s.chunkMeta(prep, p, 0))
 	if streamErr != nil {
 		cancel()
 		wg.Wait()
@@ -416,7 +477,7 @@ func (s *Synthesizer) streamChunksPipelined(ctx context.Context, prep prepared, 
 				if fallbackState == nil {
 					fallbackState = &chunkRetryState{}
 				}
-				data, err := s.synthOne(pctx, chunks[i], p, isMP3, true, budget, fallbackState, s.chunkMeta(prep, p, i))
+				data, err := s.synthOne(pctx, chunks[i], p, format, true, budget, fallbackState, s.chunkMeta(prep, p, i))
 				if err != nil {
 					cancel()
 					wg.Wait()
@@ -486,9 +547,9 @@ func isBusyError(err error) bool {
 	return errors.As(err, &e) && e.Kind == KindBusy
 }
 
-func (s *Synthesizer) streamChunk(ctx context.Context, ssmlText string, p Params, out io.Writer, isMP3 bool, budget *retryBudget, state *chunkRetryState, meta chunkLogMeta) error {
+func (s *Synthesizer) streamChunk(ctx context.Context, plainText string, p Params, out io.Writer, format string, budget *retryBudget, state *chunkRetryState, meta chunkLogMeta) error {
 	return s.runChunkAttempts(ctx, budget, state, true, meta, func(parent, attemptCtx context.Context, allowance time.Duration) (bool, bool, *Error) {
-		return s.streamingAttempt(parent, attemptCtx, ssmlText, p, out, isMP3)
+		return s.streamingAttempt(parent, attemptCtx, plainText, p, out, format)
 	})
 }
 
@@ -568,7 +629,7 @@ func writeAll(w io.Writer, b []byte) error {
 // chunkEmitter 在写出前校验一段 MP3 的前缀（剥离 ID3v2、检查 MPEG 帧同步），
 // 校验通过后把缓冲的前缀和后续数据直接透传给 out。
 type chunkEmitter struct {
-	isMP3    bool
+	format   string
 	out      io.Writer
 	started  bool
 	buf      []byte
@@ -580,7 +641,10 @@ func (e *chunkEmitter) feed(b []byte) error {
 	if len(b) == 0 {
 		return nil
 	}
-	if !e.isMP3 {
+	if e.format == FormatWAV {
+		return &Error{Kind: KindBadRequest, Msg: "wav 不支持流式写出"}
+	}
+	if e.format != FormatMP3 && e.format != FormatMP3HQ {
 		if err := e.emit(b); err != nil {
 			return err
 		}
@@ -668,6 +732,10 @@ func (e *chunkEmitter) finish() error {
 }
 
 func cacheKey(p Params, chunkBytes, chunkMaxRunes int, text string) string {
+	return cacheKeyWithNamespace(p, chunkBytes, chunkMaxRunes, "", text)
+}
+
+func cacheKeyWithNamespace(p Params, chunkBytes, chunkMaxRunes int, namespace, text string) string {
 	h := sha256.New()
 	parts := []string{
 		"schema=" + cacheSchema,
@@ -678,8 +746,11 @@ func cacheKey(p Params, chunkBytes, chunkMaxRunes int, text string) string {
 		"format=" + p.Format,
 		"chunkBytes=" + strconv.Itoa(chunkBytes),
 		"chunkMaxRunes=" + strconv.Itoa(chunkMaxRunes),
-		"text=" + text,
 	}
+	if namespace != "" {
+		parts = append(parts, "namespace="+namespace)
+	}
+	parts = append(parts, "text="+text)
 	for _, part := range parts {
 		h.Write([]byte(part))
 		h.Write([]byte{0})

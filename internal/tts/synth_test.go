@@ -65,7 +65,7 @@ func mustParams(t *testing.T) Params {
 	return p
 }
 
-func TestSynthesizeSuccessAndEscape(t *testing.T) {
+func TestSynthesizeSuccessAndPassesPlainText(t *testing.T) {
 	mp3 := mp3Frame(24)
 	f := &fakeStreamer{fn: func(ctx context.Context, text string, p Params) ([]byte, error) {
 		return mp3, nil
@@ -82,8 +82,8 @@ func TestSynthesizeSuccessAndEscape(t *testing.T) {
 		t.Fatalf("unexpected result meta %+v", res)
 	}
 	texts := f.Texts()
-	if len(texts) != 1 || texts[0] != "a &amp; b &lt; c" {
-		t.Fatalf("text not escaped before upstream: %q", texts)
+	if len(texts) != 1 || texts[0] != "a & b < c" {
+		t.Fatalf("plain text not passed to streamer: %q", texts)
 	}
 }
 

@@ -241,3 +241,31 @@ func TestEdgeStreamerPrewarmReused(t *testing.T) {
 		t.Fatalf("prewarmed session should be reused, dials=%d", *dials)
 	}
 }
+
+func TestEdgeStreamerEscapesPlainTextBeforeSending(t *testing.T) {
+	for _, streamTo := range []bool{false, true} {
+		sess := &fakeEdgeSession{}
+		var got string
+		sess.fn = func(ctx context.Context, text string, w io.Writer) error {
+			got = text
+			_, err := w.Write(mp3Frame(12))
+			return err
+		}
+		s, _ := newPoolStreamer(sess)
+		p := mustParams(t)
+		plain := `a & b < c > d`
+		var err error
+		if streamTo {
+			err = s.StreamTo(context.Background(), plain, p, &bytes.Buffer{})
+		} else {
+			_, err = s.Stream(context.Background(), plain, p)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := `a &amp; b &lt; c &gt; d`
+		if got != want {
+			t.Fatalf("streamTo=%v got %q want %q", streamTo, got, want)
+		}
+	}
+}

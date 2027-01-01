@@ -13,7 +13,7 @@ import (
 )
 
 // Streamer 是上游合成调用的抽象，便于测试注入假实现。
-// text 是已转义好的 SSML 文本内容。
+// text 是清理后的纯文本（未做 SSML 转义）；Edge 实现负责在发送前转义。
 type Streamer interface {
 	Stream(ctx context.Context, text string, p Params) ([]byte, error)
 }
@@ -160,6 +160,7 @@ func (c *countWriter) Write(b []byte) (int, error) {
 }
 
 func (s *EdgeStreamer) run(ctx context.Context, text string, p Params, dst io.Writer) error {
+	ssml := EscapeSSML(text)
 	cw := &countWriter{w: dst}
 	for attempt := 0; attempt < 2; attempt++ {
 		h, fromPool, err := s.acquire(ctx)
@@ -167,7 +168,7 @@ func (s *EdgeStreamer) run(ctx context.Context, text string, p Params, dst io.Wr
 			return err
 		}
 		cw.n = 0
-		err = h.sess.Synthesize(ctx, text, cw, turnOptions(p)...)
+		err = h.sess.Synthesize(ctx, ssml, cw, turnOptions(p)...)
 		if err == nil {
 			s.release(h)
 			return nil
