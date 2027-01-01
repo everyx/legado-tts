@@ -1,1 +1,6 @@
 /legado-tts
+/mili-ffi/target/
+*.so
+*.gguf
+/models/
+/internal/mili/testdata/*.so
