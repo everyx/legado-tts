@@ -24,7 +24,7 @@ http://HOST:8080/tts?text={{encodeURIComponent(speakText)}}&voice=mili-suqing&sp
 ```
 
 - mili 只输出 `audio/wav`，`format` 省略或 `wav`；不支持 `mp3/mp3-hq/webm`，也不支持非零 `volume`/`pitch`（返回 400）；默认 `speed` 范围仍按全局截到 0.5x–2x。
-- Legado 的 `HttpTTS.contentType` 必须能匹配 `audio/wav`（留空、`audio/wav` 或 `audio/.*`）。已有 Edge 源若写死 `audio/mpeg`，请**单独建一个 mili 源**，或把该正则改成 `audio/(mpeg|wav)`。
+- Legado 的 `HttpTTS.contentType` 若填写则必须能匹配 `audio/wav`（留空、`audio/wav` 或 `audio/.*`）；`legado-tts preset` 生成的预设不写这个选填字段，因此无需配置正则。已有 Edge 源若写死 `audio/mpeg`，请**单独建一个 mili 源**，或把该正则改成 `audio/(mpeg|wav)`。
 - `stream=1` 对 mili 仍返回**完整 WAV + 精确 `Content-Length`**（不 chunked），避免 WAV 多段/流式头问题；Edge 的 `stream=1` 行为保持不变。
 - **模型下载命令**：`./legado-tts download-mili-models [--models-dir DIR]`（或 `-d DIR`）下载并校验 trunk/yomi/3 个 film 及 LICENSE/NOTICE；目录优先级为 `--models-dir`/`-d` > `MILI_MODELS_DIR` > `./models/mili`。重复执行会跳过已通过 SHA256 的文件；也可继续使用 `scripts/fetch-mili-models.sh`。官方镜像内模型为只读，容器里跑下载命令需挂载可写目录或改 `--models-dir`。
 - **原生库与默认启用**：官方镜像把 `libmili_ffi.so` 安装到系统库路径 `/usr/local/lib/libmili_ffi.so` 并执行 `ldconfig`，模型文件放在 `/app/models/mili`，镜像 `WORKDIR /app`，默认目录即 `./models/mili`。因此**官方镜像不需要设置 `MILI_LIB_PATH` 或 `MILI_MODELS_DIR`**，系统动态加载器找到库且模型校验通过时 mili 自动启用。
@@ -46,6 +46,38 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 ```
 {"Authorization":"Bearer <AUTH_TOKEN>"}
 ```
+
+### 生成可导入预设（命令）
+
+`legado-tts preset` 生成 legado 可直接导入的交互式 HttpTTS 预设：在 legado 里长按（当前上游版本点击也会）弹出表单，可下拉切换音色、输入 `Token`；`url` 通过 `source.getLoginInfoMap().get('音色')` 读取当前选择，`header` 用内联 JS 按 `Token` 动态生成 `Authorization: Bearer ...`。
+
+```bash
+# token 建议走环境变量，避免留在 shell 历史
+AUTH_TOKEN=... legado-tts preset \
+  --base-url https://tts.lichi.tech \
+  --voices zh-CN-XiaoxiaoNeural,zh-CN-YunxiNeural,mili-suqing,mili-linxi,mili-luchuan \
+  --voice mili-suqing -o legado-preset.json
+```
+
+| 参数 | 必填 | 默认值 | 说明 |
+|---|---|---|---|
+| `--base-url` | 否 | `http://localhost:8080` | 服务根地址；只接受 http/https，末尾 `/` 和 `/tts` 会归一化，不能带查询/片段/逗号 |
+| `--voices` | 否 | `zh-CN-XiaoxiaoNeural,zh-CN-YunxiNeural,mili-suqing,mili-linxi,mili-luchuan` | 长按弹窗里 `音色` 下拉的选项（逗号分隔，校验 `^[A-Za-z0-9-]{2,64}$`，自动去重） |
+| `--voice` | 否 | `--voices` 第一项 | 默认选中的音色；不在 `--voices` 中会自动补入首位 |
+| `--token` | 否 | 环境变量 `AUTH_TOKEN`（没有则为空） | 写入 `Token` 密码框默认值；为空时不预填，用户可在 legado 弹窗中填写。显式 `--token=` 可覆盖环境变量强制清空 |
+| `-o`, `--output` | 否 | 标准输出 | 原子写入文件（同目录临时文件+rename），拒绝符号链接/目录；类 Unix 上权限为 `0600`（Windows 只支持只读位）。含 token 时勿提交/分享；脚本重定向到文件时请用 `umask 077` 或事后 `chmod 600` |
+
+- 生成的单个引擎 JSON 只包含必要项：`name`（`legado-tts（长按设置）`）、`url`、`header`（内联 JS，按 `Token` 动态生成；空 Token 返回 `{}`）、`loginUi`（`音色` select 与 `Token` password 两项）、`loginUrl`（`syncVoiceVar()`/`login()` 把当前音色写入 `sourceVariable`）。不写 `contentType`/`concurrentRate`/`pauseDuration`/`id` 等选填字段；legado 的 `contentType` 为空时不做正则校验，Media3 按内容嗅探 MP3/WAV。
+- `音色` 选项使用完整音色 ID（`mili-*` 自动走 mili 引擎，其余走 Edge），内部不单独区分 engine/voice；`Token` 在服务端启用 `AUTH_TOKEN` 时必填，否则可留空。
+- 切换音色时 `音色` select 的 `action` 会调用 `syncVoiceVar()` 更新 `sourceVariable`，`loginUrl` 里的 `login()` 也会同步；legado 的 TTS 文件缓存 key 包含 `sourceVariable`，因此换音色后不会命中旧音色的缓存。切换音色后请点弹窗右上角确定保存；若使用 legado 的「清除登录信息」，清除后重新选择音色并确定一次。
+- 重新导入同一预设会新增同名引擎（预设不带 `id`），不会覆盖旧的；建议先在 legado 里删除旧引擎再导入，避免选到带旧 Token 的旧引擎。
+- 导入入口：「我的 → 朗读引擎 → 右上角菜单 → 本地导入/在线导入」；编辑页右上角「粘贴源」也接受单个 JSON 对象。
+- Docker 镜像同样支持：
+  ```bash
+  umask 077
+  docker run --rm -e AUTH_TOKEN ghcr.io/everyx/legado-tts:latest preset --base-url https://tts.example.com > legado-preset.json
+  ```
+  不传 `-o` 时写标准输出；shell 重定向生成文件的权限由宿主机 umask 决定，含 token 时务必用 `umask 077` 或事后 `chmod 600`。
 
 ### 语速说明
 
