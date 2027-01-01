@@ -19,6 +19,8 @@ func isolateFlags(t *testing.T) {
 		"LISTEN_ADDR", "DEFAULT_VOICE", "PROXY", "MAX_TEXT_RUNES", "CHUNK_BYTES",
 		"CHUNK_MAX_RUNES", "MAX_CONCURRENCY", "CHUNK_CONCURRENCY", "QUEUE_TIMEOUT",
 		"CHUNK_TIMEOUT", "RETRY_BUDGET", "DIAL_TIMEOUT", "VOICE_CACHE_TTL", "CACHE_DIR", "CACHE_MAX_MB", "AUTH_TOKEN",
+		"MILI_LIB_PATH", "MILI_MODELS_DIR", "MILI_USER_DICT_ZH", "MILI_USER_DICT_EN", "MILI_THREADS",
+		"MILI_MAX_CONCURRENCY", "MILI_TIMEOUT", "MILI_MAX_ATTEMPTS", "MILI_MAX_TEXT_RUNES",
 	} {
 		t.Setenv(k, "")
 	}
@@ -48,6 +50,79 @@ func TestParseConfigDefaults(t *testing.T) {
 	}
 	if cfg.RetryBudget != 45*time.Second {
 		t.Fatalf("default retry-budget=%v, want 45s", cfg.RetryBudget)
+	}
+	if cfg.MiliEnabled || cfg.MiliLibPath != "" || cfg.MiliModelsDir != "" {
+		t.Fatalf("mili should be disabled by default: %+v", cfg)
+	}
+	if cfg.MiliThreads != 2 || cfg.MiliMaxConcurrency != 1 || cfg.MiliTimeout != 60*time.Second || cfg.MiliMaxAttempts != 1 || cfg.MiliMaxTextRunes != 2000 {
+		t.Fatalf("unexpected mili defaults: %+v", cfg)
+	}
+}
+
+func TestParseConfigMiliStrictEnvAndValidation(t *testing.T) {
+	// Invalid MILI_* env must error, not silently fall back.
+	isolateFlags(t)
+	t.Setenv("MILI_THREADS", "abc")
+	os.Args = []string{"legado-tts"}
+	flag.CommandLine = flag.NewFlagSet("legado-tts", flag.ContinueOnError)
+	if _, err := parseConfig(); err == nil {
+		t.Fatal("invalid MILI_THREADS should fail")
+	}
+	isolateFlags(t)
+	t.Setenv("MILI_TIMEOUT", "soon")
+	os.Args = []string{"legado-tts"}
+	flag.CommandLine = flag.NewFlagSet("legado-tts", flag.ContinueOnError)
+	if _, err := parseConfig(); err == nil {
+		t.Fatal("invalid MILI_TIMEOUT should fail")
+	}
+
+	badArgs := [][]string{
+		{"--mili-lib-path=/tmp/x.so"},
+		{"--mili-models-dir=/tmp/models"},
+		{"--mili-threads=0", "--mili-lib-path=/x", "--mili-models-dir=/m"},
+		{"--mili-threads=65", "--mili-lib-path=/x", "--mili-models-dir=/m"},
+		{"--mili-max-concurrency=0"},
+		{"--mili-timeout=0s"},
+		{"--mili-max-attempts=0"},
+		{"--mili-max-attempts=9"},
+		{"--mili-max-text-runes=0"},
+		{"--default-voice=mili-suqing"},
+		{"--default-voice=MILI-suqing", "--mili-lib-path=/x", "--mili-models-dir=/m"},
+	}
+	for _, args := range badArgs {
+		if _, err := parseWithArgs(t, args...); err == nil {
+			t.Fatalf("args %v should fail", args)
+		}
+	}
+	cfg, err := parseWithArgs(t,
+		"--default-voice=mili-suqing",
+		"--mili-lib-path=/tmp/libmili.so",
+		"--mili-models-dir=/tmp/models",
+		"--mili-threads=4",
+		"--mili-max-concurrency=2",
+		"--mili-timeout=90s",
+		"--mili-max-attempts=3",
+		"--mili-max-text-runes=3000",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.MiliEnabled || cfg.MiliThreads != 4 || cfg.MiliMaxConcurrency != 2 || cfg.MiliTimeout != 90*time.Second || cfg.MiliMaxAttempts != 3 || cfg.MiliMaxTextRunes != 3000 {
+		t.Fatalf("mili flags unexpected: %+v", cfg)
+	}
+}
+
+func TestParseConfigMiliEnvInvalidOverriddenByFlag(t *testing.T) {
+	isolateFlags(t)
+	t.Setenv("MILI_THREADS", "abc")
+	os.Args = []string{"legado-tts", "--mili-threads=4"}
+	flag.CommandLine = flag.NewFlagSet("legado-tts", flag.ContinueOnError)
+	cfg, err := parseConfig()
+	if err != nil {
+		t.Fatalf("flag override should ignore invalid env: %v", err)
+	}
+	if cfg.MiliThreads != 4 {
+		t.Fatalf("mili-threads=%d", cfg.MiliThreads)
 	}
 }
 

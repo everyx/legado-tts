@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/everyx/legado-tts/internal/mili"
 	"github.com/everyx/legado-tts/internal/tts"
 	"github.com/everyx/legado-tts/internal/voices"
 )
@@ -33,6 +34,11 @@ type Config struct {
 	Synthesizer  *tts.Synthesizer
 	Voices       *voices.Service
 	Logger       *slog.Logger
+
+	MiliSynthesizer  *tts.Synthesizer // nil 表示 mili 未启用
+	MiliVoices       []string         // 允许的 base 名，如 suqing/linxi/luchuan
+	MiliMaxTextRunes int              // <=0 时回退到 MaxTextRunes
+	MiliHealthy      func() bool      // 可选：引擎真实健康状态（nil 时视为已配置即 ready）
 }
 
 // Server 装配 HTTP 处理器。
@@ -57,6 +63,19 @@ func New(cfg Config) http.Handler {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	st := s.cfg.Synthesizer.Stats()
+	miliHealth := map[string]any{
+		"enabled": false, "ready": false,
+		"inflight": 0, "queued": 0, "flights": 0, "waiters": 0,
+	}
+	if s.cfg.MiliSynthesizer != nil {
+		ms := s.cfg.MiliSynthesizer.Stats()
+		ready := s.cfg.MiliHealthy == nil || s.cfg.MiliHealthy()
+		miliHealth = map[string]any{
+			"enabled": true, "ready": ready,
+			"inflight": ms.Inflight, "queued": ms.Queued,
+			"flights": ms.Flights, "waiters": ms.Waiters,
+		}
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"voicesCached": s.cfg.Voices.Cached(),
@@ -64,6 +83,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"queued":       st.Queued,
 		"flights":      st.Flights,
 		"waiters":      st.Waiters,
+		"mili":         miliHealth,
 	})
 }
 
@@ -102,7 +122,8 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "text 不能为空")
 		return
 	}
-	if n := utf8.RuneCountInString(strings.TrimSpace(raw.Text)); n > s.cfg.MaxTextRunes {
+	n := utf8.RuneCountInString(strings.TrimSpace(raw.Text))
+	if n > s.cfg.MaxTextRunes {
 		writeErr(w, http.StatusRequestEntityTooLarge,
 			fmt.Sprintf("文本过长：%d 字超过上限 %d", n, s.cfg.MaxTextRunes))
 		return
@@ -116,17 +137,42 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	isMili := mili.IsVoice(params.Voice)
+	var synth *tts.Synthesizer
+	maxRunes := s.cfg.MaxTextRunes
+	if isMili {
+		if s.cfg.MiliSynthesizer == nil {
+			writeErr(w, http.StatusBadRequest, "mili 引擎未启用（请配置 MILI_LIB_PATH 和 MILI_MODELS_DIR）")
+			return
+		}
+		base := mili.BaseVoice(params.Voice)
+		if !containsString(s.cfg.MiliVoices, base) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("音色 %s 不存在，见 /voices", params.Voice))
+			return
+		}
+		if s.cfg.MiliMaxTextRunes > 0 && s.cfg.MiliMaxTextRunes < maxRunes {
+			maxRunes = s.cfg.MiliMaxTextRunes
+		}
+		synth = s.cfg.MiliSynthesizer
+	} else {
+		synth = s.cfg.Synthesizer
+	}
+	if n > maxRunes {
+		writeErr(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("文本过长：%d 字超过上限 %d", n, maxRunes))
+		return
+	}
 	if known, exists := s.cfg.Voices.Check(params.Voice); known && !exists {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("音色 %s 不存在，见 /voices", params.Voice))
 		return
 	}
 
-	if params.Stream {
-		s.serveStream(w, r, raw.Text, params)
+	if params.Stream && !isMili {
+		s.serveStream(w, r, raw.Text, params, synth)
 		return
 	}
 
-	res, err := s.cfg.Synthesizer.Synthesize(r.Context(), raw.Text, params)
+	res, err := synth.Synthesize(r.Context(), raw.Text, params)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return // 客户端已断开，无需写响应
@@ -141,9 +187,9 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 
 // serveStream 处理 stream=1：边合成边写出 chunked 音频。
 // 写出开始后若合成失败，无法再改状态码/错误文案，直接中断连接让客户端感知流被截断。
-func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, text string, params tts.Params) {
+func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, text string, params tts.Params, synth *tts.Synthesizer) {
 	sr := &streamResponseWriter{w: w, contentType: params.ContentType(), rate: params.Rate}
-	res, err := s.cfg.Synthesizer.SynthesizeStream(r.Context(), text, params, sr)
+	res, err := synth.SynthesizeStream(r.Context(), text, params, sr)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return
@@ -281,6 +327,22 @@ func rawFromValues(get func(string) string) rawRequest {
 		Format: get("format"),
 		Stream: get("stream"),
 	}
+}
+
+func (s *Server) synthForParams(params tts.Params) *tts.Synthesizer {
+	if mili.IsVoice(params.Voice) && s.cfg.MiliSynthesizer != nil {
+		return s.cfg.MiliSynthesizer
+	}
+	return s.cfg.Synthesizer
+}
+
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -424,7 +486,7 @@ func (s *Server) logTTSError(event, stage string, r *http.Request, err error, ra
 		"kind", kind,
 		"msg", truncateLogText(msg),
 		"err", truncateLogText(cause),
-		"req", s.cfg.Synthesizer.RequestKey(rawText, params),
+		"req", s.synthForParams(params).RequestKey(rawText, params),
 		"runes", utf8.RuneCountInString(strings.TrimSpace(rawText)),
 		"stream", params.Stream,
 		"format", params.Format,
