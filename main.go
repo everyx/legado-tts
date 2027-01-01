@@ -42,7 +42,7 @@ type config struct {
 	AuthToken        string
 	ShowVersion      bool
 
-	MiliEnabled        bool
+	MiliMode           string
 	MiliLibPath        string
 	MiliModelsDir      string
 	MiliUserDictZH     string
@@ -127,8 +127,9 @@ func parseConfig() (config, error) {
 		}
 		return d
 	}
-	flag.StringVar(&cfg.MiliLibPath, "mili-lib-path", envStr("MILI_LIB_PATH", ""), "mili 原生库 .so 路径（空 = 禁用 mili）")
-	flag.StringVar(&cfg.MiliModelsDir, "mili-models-dir", envStr("MILI_MODELS_DIR", ""), "mili 模型目录（启用时必填）")
+	flag.StringVar(&cfg.MiliMode, "mili-enabled", envStr("MILI_ENABLED", "auto"), "mili 启用模式：auto（默认按依赖可用性）/on（强制启用，缺失报错）/off（禁用）")
+	flag.StringVar(&cfg.MiliLibPath, "mili-lib-path", envStr("MILI_LIB_PATH", ""), "mili 原生库 .so 路径（空 = 交给系统动态加载器查找 libmili_ffi.so）")
+	flag.StringVar(&cfg.MiliModelsDir, "mili-models-dir", envStr("MILI_MODELS_DIR", ""), "mili 模型目录（空 = 使用默认目录自动探测）")
 	flag.StringVar(&cfg.MiliUserDictZH, "mili-user-dict-zh", envStr("MILI_USER_DICT_ZH", ""), "mili 中文发音词典路径")
 	flag.StringVar(&cfg.MiliUserDictEN, "mili-user-dict-en", envStr("MILI_USER_DICT_EN", ""), "mili 英文发音词典路径")
 	flag.IntVar(&cfg.MiliThreads, "mili-threads", envIntStrict("MILI_THREADS", 2), "mili Rust 内部并行线程数（1–64）")
@@ -191,22 +192,27 @@ func parseConfig() (config, error) {
 	if cfg.MiliMaxTextRunes < 1 {
 		return cfg, errors.New("mili-max-text-runes 必须 ≥ 1")
 	}
-	cfg.MiliEnabled = cfg.MiliLibPath != "" || cfg.MiliModelsDir != ""
-	if cfg.MiliEnabled && (cfg.MiliLibPath == "" || cfg.MiliModelsDir == "") {
-		return cfg, errors.New("启用 mili 时必须同时设置 MILI_LIB_PATH 与 MILI_MODELS_DIR")
+	cfg.MiliMode = strings.ToLower(strings.TrimSpace(cfg.MiliMode))
+	switch cfg.MiliMode {
+	case "auto", "on", "off":
+	default:
+		return cfg, fmt.Errorf("mili-enabled 不支持 %q，可选 auto、on、off", cfg.MiliMode)
 	}
-	if strings.HasPrefix(strings.ToLower(cfg.DefaultVoice), mili.VoicePrefix) {
-		if !strings.HasPrefix(cfg.DefaultVoice, mili.VoicePrefix) {
-			return cfg, errors.New("DEFAULT_VOICE 的 mili 前缀必须为小写 mili-")
-		}
-		if !cfg.MiliEnabled {
-			return cfg, errors.New("DEFAULT_VOICE 是 mili 音色但 mili 引擎未启用")
-		}
+	if strings.HasPrefix(strings.ToLower(cfg.DefaultVoice), mili.VoicePrefix) &&
+		!strings.HasPrefix(cfg.DefaultVoice, mili.VoicePrefix) {
+		return cfg, errors.New("DEFAULT_VOICE 的 mili 前缀必须为小写 mili-")
 	}
 	return cfg, nil
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "download-mili-models" {
+		if err := runDownloadMiliModels(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "fatal:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
@@ -257,10 +263,28 @@ func run() error {
 	if miliMaxTextRunes > cfg.MaxTextRunes {
 		miliMaxTextRunes = cfg.MaxTextRunes
 	}
-	if cfg.MiliEnabled {
+	rt, err := resolveMiliRuntime(cfg, defaultMiliResolvers())
+	if err != nil {
+		return err
+	}
+	miliEnabled := rt.Enabled
+	if !miliEnabled {
+		hint := "可运行 legado-tts download-mili-models 下载/校验模型"
+		if cfg.MiliMode == "off" {
+			hint = "已由 MILI_ENABLED=off 禁用"
+		}
+		logger.Info("mili 未启用",
+			"mode", cfg.MiliMode,
+			"models_dir", rt.ModelsDir,
+			"lib_err", errorText(rt.LibErr),
+			"models_err", errorText(rt.ModelsErr),
+			"hint", hint,
+		)
+	}
+	if miliEnabled {
 		eng, err := mili.Open(mili.Config{
 			LibPath:      cfg.MiliLibPath,
-			ModelsDir:    cfg.MiliModelsDir,
+			ModelsDir:    rt.ModelsDir,
 			UserDictZH:   cfg.MiliUserDictZH,
 			UserDictEN:   cfg.MiliUserDictEN,
 			Threads:      uint32(cfg.MiliThreads),
@@ -354,7 +378,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("legado-tts listening", "addr", cfg.ListenAddr, "default_voice", cfg.DefaultVoice, "mili_enabled", cfg.MiliEnabled)
+		logger.Info("legado-tts listening", "addr", cfg.ListenAddr, "default_voice", cfg.DefaultVoice, "mili_enabled", miliEnabled)
 		errCh <- srv.ListenAndServe()
 	}()
 

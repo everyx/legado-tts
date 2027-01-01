@@ -7,6 +7,12 @@ import "context"
 // Service is a stub on platforms where purego/linux dynamic loading is unsupported.
 type Service struct{}
 
+func SystemLibraryAvailable() bool { return false }
+
+func ResolveLibrary(string) (string, error) {
+	return "", ErrLibraryNotFound
+}
+
 func Open(Config) (Engine, error) {
 	return nil, errf(CodeModel, "mili 原生引擎仅支持 linux amd64/arm64")
 }

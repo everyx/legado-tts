@@ -3,7 +3,7 @@
 # Usage: scripts/fetch-mili-models.sh [output-dir]
 set -euo pipefail
 
-out_dir="${1:-/models/mili}"
+out_dir="${1:-models/mili}"
 base="https://huggingface.co/kevinzhow/mili-tts/resolve/v0.3.3"
 mkdir -p "$out_dir"
 
@@ -41,20 +41,8 @@ download_verify yomi.gguf \
   'mili-yomi-zh/mili-yomi-zh-q8_0.gguf' \
   '3b0047ca00e52fbb7b19c74f8d8ccabff23720aa92dfbd1479df695614a54003'
 
-for doc in LICENSE NOTICE; do
-  out="$out_dir/$doc"
-  if [[ ! -s "$out" ]]; then
-    tmp="$(mktemp "$out.tmp.XXXXXX")"
-    curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -o "$tmp" "$base/$doc"
-    if [[ ! -s "$tmp" ]]; then
-      rm -f "$tmp"
-      echo "empty document $doc" >&2
-      exit 1
-    fi
-    mv -f "$tmp" "$out"
-    chmod 0644 "$out"
-  fi
-done
+download_verify LICENSE LICENSE '36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8'
+download_verify NOTICE NOTICE 'a49cf9ba2ff0249e71faa63bed4ac61d17a9403c553724c81cde0e73b41b2533'
 
 echo "mili models ready in $out_dir"
 ls -l "$out_dir"

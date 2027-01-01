@@ -112,8 +112,8 @@ func TestOpenRejectsMissingModelDirAndBadThreads(t *testing.T) {
 	if _, err := Open(Config{LibPath: lib, ModelsDir: t.TempDir(), Threads: 65}); err == nil {
 		t.Fatal("threads=65 should fail")
 	}
-	if _, err := Open(Config{LibPath: "", ModelsDir: t.TempDir()}); err == nil {
-		t.Fatal("empty lib path should fail")
+	if _, err := Open(Config{LibPath: filepath.Join(t.TempDir(), "missing.so"), ModelsDir: t.TempDir()}); err == nil {
+		t.Fatal("missing explicit lib path should fail")
 	}
 }
 
