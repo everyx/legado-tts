@@ -1,6 +1,6 @@
 # legado-tts
 
-给开源阅读 App「legado」用的在线朗读 TTS Web 服务：Go 单二进制，后端是微软 Edge 朗读接口（通过 [edge-tts-go](https://github.com/wujunwei928/edge-tts-go) 的 [fork](https://github.com/everyx/edge-tts-go)）。设计与决策依据见 [DESIGN.md](DESIGN.md)。
+给开源阅读 App「legado」用的在线朗读 TTS Web 服务：Go 服务，内置微软 Edge 朗读接口（通过 [edge-tts-go](https://github.com/wujunwei928/edge-tts-go) 的 [fork](https://github.com/everyx/edge-tts-go)），并可选加载原生 mili-tts 引擎（Rust cdylib，经 purego 加载，输出 24kHz WAV）。设计与决策依据见 [DESIGN.md](DESIGN.md)。
 
 ## 在 legado 里配置
 
@@ -14,6 +14,23 @@ http://HOST:8080/tts?text={{encodeURIComponent(speakText)}}&speed={{speakSpeed}}
 
 需要固定音色/音量/音调时加参数：`&voice=zh-CN-YunxiNeural&volume=+0%25&pitch=+0Hz`（`%` 在 URL 里要写成 `%25`）。
 `contentType` 留空或填 `audio/.*`；`concurrentRate` 保持 `0`。
+
+### 使用 mili 引擎（可选）
+
+服务端启用 mili 后，把 `voice` 改成 `mili-suqing`、`mili-linxi` 或 `mili-luchuan` 即可，例如：
+
+```
+http://HOST:8080/tts?text={{encodeURIComponent(speakText)}}&voice=mili-suqing&speed={{speakSpeed}}
+```
+
+- mili 只输出 `audio/wav`，`format` 省略或 `wav`；不支持 `mp3/mp3-hq/webm`，也不支持非零 `volume`/`pitch`（返回 400）；默认 `speed` 范围仍按全局截到 0.5x–2x。
+- Legado 的 `HttpTTS.contentType` 必须能匹配 `audio/wav`（留空、`audio/wav` 或 `audio/.*`）。已有 Edge 源若写死 `audio/mpeg`，请**单独建一个 mili 源**，或把该正则改成 `audio/(mpeg|wav)`。
+- `stream=1` 对 mili 仍返回**完整 WAV + 精确 `Content-Length`**（不 chunked），避免 WAV 多段/流式头问题；Edge 的 `stream=1` 行为保持不变。
+- 启用方式：容器镜像已包含 `libmili_ffi.so` 与 `/models/mili`，启动时加环境变量：
+  ```bash
+  -e MILI_LIB_PATH=/usr/local/lib/mili/libmili_ffi.so -e MILI_MODELS_DIR=/models/mili
+  ```
+  可选：`MILI_USER_DICT_ZH`、`MILI_USER_DICT_EN`、`MILI_THREADS`(2，Rust 内部分句线程)、`MILI_MAX_CONCURRENCY`(1，请求级并发；与 `MILI_THREADS` 同时调大会按乘积开线程，小主机建议保持默认)、`MILI_TIMEOUT`(60s)、`MILI_MAX_ATTEMPTS`(1)、`MILI_MAX_TEXT_RUNES`(2000，实际取它与 `MAX_TEXT_RUNES` 的较小值)。未配置 `MILI_LIB_PATH`/`MILI_MODELS_DIR` 时 mili 关闭、行为与之前一致。
 
 **长文本（POST，URL 选项）**，绕过 GET URL 长度限制，加 `"stream":1` 边合成边播放（首字节更早，无需等整段合成完）：
 
@@ -35,11 +52,11 @@ legado 的 `speakSpeed` 范围 5–50（10 = 1.0x）。服务端映射 `rate = (
 
 | 接口 | 说明 |
 |---|---|
-| `GET/POST /tts` | 合成音频。参数：`text`（必填）、`voice`、`rate`（如 `+10%`）、`speed`（legado 倍速，10=1.0x，与 `rate` 互斥）、`volume`、`pitch`（如 `+10Hz`/`-5%`）、`format`（`mp3` 默认 / `mp3-hq` / `webm`）、`stream`（`1`/`true` 边合成边返回 chunked 流，默认整段返回）。POST 支持 JSON 或表单 |
-| `GET /voices` | 音色列表（JSON，可加 `locale=zh-CN`、`q=` 过滤） |
-| `GET /healthz` | 健康检查 |
+| `GET/POST /tts` | 合成音频。参数：`text`（必填）、`voice`（`mili-*` 走 mili 引擎，否则走 Edge）、`rate`（如 `+10%`）、`speed`（legado 倍速，10=1.0x，与 `rate` 互斥）、`volume`、`pitch`（如 `+10Hz`/`-5%`）、`format`（Edge：`mp3` 默认 / `mp3-hq` / `webm`；mili：`wav` 默认且唯一）、`stream`（`1`/`true` Edge 边合成边返回 chunked 流；mili 仍返回完整 WAV，默认整段返回）。POST 支持 JSON 或表单 |
+| `GET /voices` | 音色列表（JSON，可加 `locale=zh-CN`、`q=` 过滤；启用 mili 时包含 `mili-*` 静态音色） |
+| `GET /healthz` | 健康检查；`mili` 对象包含 `enabled/ready/inflight/queued/flights/waiters` |
 
-成功响应：`200`，`Content-Type: audio/mpeg`（或 `audio/webm`），精确 `Content-Length`；失败响应：非 2xx + `text/plain; charset=utf-8` 的中文提示（legado 会把正文显示到日志/弹窗）。
+成功响应：`200`，Edge 为 `Content-Type: audio/mpeg`（或 `audio/webm`），mili 为 `audio/wav`，均带精确 `Content-Length`（Edge 的 `stream=1` 未命中缓存时为 chunked 无 `Content-Length`）；失败响应：非 2xx + `text/plain; charset=utf-8` 的中文提示（legado 会把正文显示到日志/弹窗）。
 
 ## 运行
 
@@ -58,7 +75,7 @@ docker run -d --name legado-tts -p 8080:8080 ghcr.io/everyx/legado-tts:latest
 
 `CACHE_DIR` 非空才启用（默认关闭），按「音色/语速/音量/音调/格式/文本」做 key 缓存整段音频，上限 `CACHE_MAX_MB`（默认 64，按最后修改时间淘汰最旧文件）。
 
-镜像以 distroless `nonroot` 用户运行（uid/gid 均为 `65532`），启用缓存时该目录必须对 65532 可写，否则服务启动即报错退出。镜像已预建 `/cache` 并归属 65532，可直接挂卷：
+镜像基于 Debian bookworm-slim，以非 root 用户运行（uid/gid 均为 `65532`）；因为 purego 需要 glibc/libdl 动态加载，**不再使用 distroless/static 或 Alpine/musl 运行时**。启用缓存时该目录必须对 65532 可写，否则服务启动即报错退出。镜像已预建 `/cache` 并归属 65532，可直接挂卷：
 
 ```bash
 # 命名卷（推荐，目录归属由镜像继承）
@@ -76,7 +93,15 @@ docker run -d --name legado-tts -p 8080:8080 \
 
 命中缓存的响应带 `X-Cache: HIT`（流式请求命中缓存时回退为带 `Content-Length` 的完整响应）；合成失败不写缓存。缓存临时文件使用唯一名后原子替换，同 key 并发写不交错。
 
-配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(500)、`MAX_CONCURRENCY`(1)、`CHUNK_CONCURRENCY`(1)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`RETRY_BUDGET`(45s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`。
+配置项均可用同名环境变量（`flag` 优先）：`LISTEN_ADDR`、`DEFAULT_VOICE`、`PROXY`、`MAX_TEXT_RUNES`(8000)、`CHUNK_BYTES`(4096)、`CHUNK_MAX_RUNES`(500)、`MAX_CONCURRENCY`(1)、`CHUNK_CONCURRENCY`(1)、`QUEUE_TIMEOUT`(30s)、`CHUNK_TIMEOUT`(30s)、`RETRY_BUDGET`(45s)、`DIAL_TIMEOUT`(20s)、`VOICE_CACHE_TTL`(24h)、`CACHE_DIR`（空=不缓存）、`CACHE_MAX_MB`(64)、`AUTH_TOKEN`；mili 相关：`MILI_LIB_PATH`、`MILI_MODELS_DIR`、`MILI_USER_DICT_ZH`、`MILI_USER_DICT_EN`、`MILI_THREADS`(2)、`MILI_MAX_CONCURRENCY`(1)、`MILI_TIMEOUT`(60s)、`MILI_MAX_ATTEMPTS`(1)、`MILI_MAX_TEXT_RUNES`(2000)。
+
+### mili 缓存与限制
+
+- mili 缓存 key 额外包含 `mili:<模型/词典/libmili_ffi.so 指纹>`，升级模型或原生库后旧缓存自动失效，不影响 Edge key。
+- mili 单次请求文本上限默认 2000 字（`MILI_MAX_TEXT_RUNES`，实际取它与 `MAX_TEXT_RUNES` 的较小值），超限返回 413；24kHz PCM16 WAV 约 48KB/s，长段落体积明显大于 MP3。
+- mili 纯标点/无可发音内容返回 400，不返回静音 WAV；`MILI_MAX_ATTEMPTS` 默认 1（本地引擎失败不长时间重试）。
+- mili 通过 Edge 不可达时 `/voices` 仍返回静态 `mili-*` 音色并以 30s 短间隔后台重试 Edge 列表；音频请求中 Edge 音色校验不会被静态回退误杀。
+- mili 的原生引擎接口留在 `internal/mili.Engine`，后续可替换为 Go 1.28 `simd` 实现，HTTP/缓存/路由层不感知。
 
 ### 重试、合并与日志
 
@@ -89,11 +114,22 @@ docker run -d --name legado-tts -p 8080:8080 \
 ## 开发
 
 ```bash
+# Go 测试（默认使用 gcc 现场编译 internal/mili/testdata/fake_mili.c 验证 purego ABI，不依赖 Rust 工具链）
 go test -race ./...
-REAL_EDGE=1 go test ./internal/tts -run RealEdge -v   # 真实调用 Edge 接口的集成测试
+
+# Rust 侧构建与单测
+cargo build --locked --release --manifest-path mili-ffi/Cargo.toml
+cargo test --locked --release --manifest-path mili-ffi/Cargo.toml
+
+# 真实调用 Edge / mili 的集成测试
+REAL_EDGE=1 go test ./internal/tts -run RealEdge -v
+MILI_REAL_LIB=$PWD/mili-ffi/target/release/libmili_ffi.so \
+MILI_TEST_MODELS_DIR=/path/to/models go test ./internal/mili -run RealEngineSmoke -v
+MILI_LIB_PATH=$PWD/mili-ffi/target/release/libmili_ffi.so \
+MILI_MODELS_DIR=/path/to/models ./legado-tts   # 模型目录由 scripts/fetch-mili-models.sh 生成
 ```
 
-发版走 Conventional Commits + release-please：合并 release PR 后自动打 tag/生成 CHANGELOG，并由 GitHub Actions 构建多架构镜像推送到 GHCR。CI（`.github/workflows/ci.yml`）在 push 与 PR 上跑 `go vet`、`go test -race`、`go build`。
+发版走 Conventional Commits + release-please：合并 release PR 后自动打 tag/生成 CHANGELOG，并由 GitHub Actions 构建多架构镜像推送到 GHCR。CI（`.github/workflows/ci.yml`）在 push 与 PR 上跑 Rust `cargo build/test`（含下载校验模型后的真实模型 smoke）、`go vet`、`go test -race`、`CGO_ENABLED=0 go test ./internal/mili`、真实 `.so` Go smoke，以及 amd64/arm64 容器 smoke（启用 mili，三音色校验 WAV 与精确 Content-Length）。
 
 依赖的 edge-tts-go 补丁在 fork `github.com/everyx/edge-tts-go` 的 `feat/context-timeout` 分支（`go.mod` 通过 `replace` 指向该提交），补丁说明见下：
 
