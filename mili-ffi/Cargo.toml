@@ -1,0 +1,23 @@
+[package]
+name = "mili_ffi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "C ABI wrapper for mili-tts v0.3.3 bilingual Mandarin/English speech synthesis (24 kHz mono PCM16 WAV)"
+
+[lib]
+name = "mili_ffi"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[dependencies]
+zh_frontend = { git = "https://github.com/kevinzhow/mili-tts.git", rev = "e993a998ac4ef55d090f2c5bd6f881749eac1f8a", features = ["neural-yomi"] }
+en_frontend = { git = "https://github.com/kevinzhow/mili-tts.git", rev = "e993a998ac4ef55d090f2c5bd6f881749eac1f8a" }
+chibi-core = { git = "https://github.com/kevinzhow/chibi_tts_flutter.git", rev = "f0da3a1bb62d09ccec84401378bc63c64692b373" }
+chibi-tts = { git = "https://github.com/kevinzhow/chibi_tts_flutter.git", rev = "f0da3a1bb62d09ccec84401378bc63c64692b373" }
+serde = { version = "1", features = ["derive"] }

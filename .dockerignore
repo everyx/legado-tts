@@ -2,3 +2,7 @@
 .github
 legado-tts
 *.md
+mili-ffi/target
+*.so
+*.gguf
+models
