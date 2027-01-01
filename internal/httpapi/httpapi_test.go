@@ -168,7 +168,7 @@ func TestGETTTSSuccessContract(t *testing.T) {
 	}
 }
 
-func TestGETTTSEscapesTextForSSML(t *testing.T) {
+func TestGETTTSPassesPlainTextToStreamer(t *testing.T) {
 	env := newEnv(t)
 	resp := doReq(t, env.handler, http.MethodGet, "/tts?text=a%20%26%20b%20%3C%20c", "", nil, nil)
 	resp.Body.Close()
@@ -176,8 +176,8 @@ func TestGETTTSEscapesTextForSSML(t *testing.T) {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
 	texts := env.stream.Texts()
-	if len(texts) != 1 || texts[0] != "a &amp; b &lt; c" {
-		t.Fatalf("ssml text %q", texts)
+	if len(texts) != 1 || texts[0] != "a & b < c" {
+		t.Fatalf("plain text %q", texts)
 	}
 }
 
@@ -195,7 +195,7 @@ func TestTTSErrorContractPlainText(t *testing.T) {
 		{"invalid voice chars", "/tts?text=hi&voice=zh%27%3E", 400, "voice 不合法"},
 		{"bare percent", "/tts?text=hi&rate=10%25%25", 400, ""},
 		{"speed zero", "/tts?text=hi&speed=0", 400, "speed 超出范围"},
-		{"bad format", "/tts?text=hi&format=wav", 400, "format 不支持"},
+		{"edge rejects wav", "/tts?text=hi&format=wav", 400, "format=wav 仅 mili"},
 		{"too long", "/tts?text=" + strings.Repeat("a", 101), 413, "文本过长"},
 		{"webm multi chunk", "/tts?text=" + strings.Repeat("a", 25) + "&format=webm", 400, "webm"},
 	}
@@ -253,7 +253,7 @@ func TestTTSPostJSONAndNumberSpeed(t *testing.T) {
 		t.Fatalf("status %d body=%s", resp.StatusCode, b)
 	}
 	texts := env.stream.Texts()
-	if len(texts) != 1 || !strings.Contains(texts[0], `&amp; &lt;`) || !strings.Contains(texts[0], "\"引号\"") || !strings.Contains(texts[0], "\n") {
+	if len(texts) != 1 || !strings.Contains(texts[0], `& <尖括号>`) || !strings.Contains(texts[0], "\"引号\"") || !strings.Contains(texts[0], "\n") {
 		t.Fatalf("unexpected upstream text %q", texts)
 	}
 }

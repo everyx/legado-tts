@@ -206,7 +206,7 @@ func (s *Synthesizer) runChunkAttempts(parent context.Context, budget *retryBudg
 		if parent.Err() != nil {
 			return ctxError(parent)
 		}
-		if state.attempts >= maxChunkAttempts {
+		if state.attempts >= s.maxAttempts() {
 			if state.localErr != nil {
 				return normalizeFinalTimeout(state.localErr)
 			}
@@ -286,7 +286,7 @@ func (s *Synthesizer) runChunkAttempts(parent context.Context, budget *retryBudg
 			state.localErr = e
 			budget.recordErr(e)
 		}
-		if state.attempts >= maxChunkAttempts {
+		if state.attempts >= s.maxAttempts() {
 			s.logAttempt(meta, state.attempts, e, elapsed, 0, false, false)
 			return normalizeFinalTimeout(state.localErr)
 		}
@@ -416,7 +416,7 @@ func (s *Synthesizer) withAttemptContext(parent, attemptCtx context.Context, fn 
 }
 
 // bufferedAttempt 执行一次整段缓冲尝试：等名额 → 额度内 chunkCtx → 上游整段返回 / 校验。
-func (s *Synthesizer) bufferedAttempt(parent, attemptCtx context.Context, ssmlText string, p Params, isMP3 bool) (emitted, truncated bool, data []byte, e *Error) {
+func (s *Synthesizer) bufferedAttempt(parent, attemptCtx context.Context, plainText string, p Params, format string) (emitted, truncated bool, data []byte, e *Error) {
 	if err := s.acquire(parent, attemptCtx); err != nil {
 		return false, false, nil, toError(err, parent)
 	}
@@ -424,15 +424,13 @@ func (s *Synthesizer) bufferedAttempt(parent, attemptCtx context.Context, ssmlTe
 
 	truncated, e = s.withAttemptContext(parent, attemptCtx, func(chunkCtx context.Context) *Error {
 		var err error
-		data, err = s.streamer.Stream(chunkCtx, ssmlText, p)
+		data, err = s.streamer.Stream(chunkCtx, plainText, p)
 		if err != nil {
 			return toError(err, chunkCtx)
 		}
-		if isMP3 {
-			data, err = PrepareChunk(data)
-			if err != nil {
-				return toError(err, chunkCtx)
-			}
+		data, err = prepareChunkForFormat(format, data)
+		if err != nil {
+			return toError(err, chunkCtx)
 		}
 		if len(data) == 0 {
 			return &Error{Kind: KindUpstream, Msg: "上游返回空音频"}
@@ -446,7 +444,7 @@ func (s *Synthesizer) bufferedAttempt(parent, attemptCtx context.Context, ssmlTe
 }
 
 // streamingAttempt 执行一次流式尝试：等名额 → 额度内 chunkCtx → 帧校验并写给 out。
-func (s *Synthesizer) streamingAttempt(parent, attemptCtx context.Context, ssmlText string, p Params, out io.Writer, isMP3 bool) (emitted, truncated bool, e *Error) {
+func (s *Synthesizer) streamingAttempt(parent, attemptCtx context.Context, plainText string, p Params, out io.Writer, format string) (emitted, truncated bool, e *Error) {
 	if err := s.acquire(parent, attemptCtx); err != nil {
 		return false, false, toError(err, parent)
 	}
@@ -455,15 +453,16 @@ func (s *Synthesizer) streamingAttempt(parent, attemptCtx context.Context, ssmlT
 	truncated, e = s.withAttemptContext(parent, attemptCtx, func(chunkCtx context.Context) *Error {
 		ss, ok := s.streamer.(StreamingStreamer)
 		if !ok {
-			data, err := s.streamer.Stream(chunkCtx, ssmlText, p)
+			if format == FormatWAV {
+				return &Error{Kind: KindBadRequest, Msg: "wav 不支持流式写出"}
+			}
+			data, err := s.streamer.Stream(chunkCtx, plainText, p)
 			if err != nil {
 				return toError(err, chunkCtx)
 			}
-			if isMP3 {
-				data, err = PrepareChunk(data)
-				if err != nil {
-					return toError(err, chunkCtx)
-				}
+			data, err = prepareChunkForFormat(format, data)
+			if err != nil {
+				return toError(err, chunkCtx)
 			}
 			if len(data) == 0 {
 				return &Error{Kind: KindUpstream, Msg: "上游返回空音频"}
@@ -475,7 +474,7 @@ func (s *Synthesizer) streamingAttempt(parent, attemptCtx context.Context, ssmlT
 			return nil
 		}
 
-		em := &chunkEmitter{isMP3: isMP3, out: out}
+		em := &chunkEmitter{format: format, out: out}
 		frames := make(chan []byte)
 		errCh := make(chan error, 1)
 		go func() {
@@ -484,7 +483,7 @@ func (s *Synthesizer) streamingAttempt(parent, attemptCtx context.Context, ssmlT
 					errCh <- &Error{Kind: KindUpstream, Msg: "上游合成失败：内部错误", Err: panicError(r)}
 				}
 			}()
-			errCh <- ss.StreamTo(chunkCtx, ssmlText, p, writerFunc(func(b []byte) error {
+			errCh <- ss.StreamTo(chunkCtx, plainText, p, writerFunc(func(b []byte) error {
 				select {
 				case frames <- b:
 					return nil

@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/everyx/legado-tts/internal/mili"
 )
 
 // Params 是归一化后的合成参数，格式与 edge-tts-go 的 prosody 语法一致。
@@ -33,6 +35,7 @@ const (
 	FormatMP3   = "mp3"
 	FormatMP3HQ = "mp3-hq"
 	FormatWebM  = "webm"
+	FormatWAV   = "wav"
 
 	minRatePercent = -50
 	maxRatePercent = 100
@@ -45,7 +48,7 @@ var (
 	voiceRe     = regexp.MustCompile(`^[A-Za-z0-9-]{2,64}$`)
 	rateRe      = regexp.MustCompile(`^([+-]?)(\d+)%$`)
 	pitchRe     = regexp.MustCompile(`^([+-]?)(\d+)(Hz|hz|HZ|%)$`)
-	formatNames = map[string]bool{FormatMP3: true, FormatMP3HQ: true, FormatWebM: true}
+	formatNames = map[string]bool{FormatMP3: true, FormatMP3HQ: true, FormatWebM: true, FormatWAV: true}
 )
 
 // NormalizeParams 校验并归一化请求参数；defaultVoice 在请求未带 voice 时生效。
@@ -57,6 +60,16 @@ func NormalizeParams(raw RawParams, defaultVoice string) (Params, error) {
 	}
 	if !voiceRe.MatchString(p.Voice) {
 		return Params{}, errBad("voice 不合法：只允许字母、数字和连字符（2-64 个字符）")
+	}
+	isMili := mili.IsVoice(p.Voice)
+	if isMili && len(p.Voice) == len(mili.VoicePrefix) {
+		return Params{}, errBad("mili 音色名不能为空")
+	}
+	if !isMili && strings.HasPrefix(strings.ToLower(p.Voice), mili.VoicePrefix) {
+		return Params{}, errBad("mili 音色前缀必须为小写 mili-")
+	}
+	if isMili {
+		p.Format = FormatWAV
 	}
 
 	rateRaw := strings.TrimSpace(raw.Rate)
@@ -88,6 +101,9 @@ func NormalizeParams(raw RawParams, defaultVoice string) (Params, error) {
 		}
 		p.Volume = canonicalPercent(v)
 	}
+	if isMili && !zeroPercentValue(p.Volume) {
+		return Params{}, errBad("mili 引擎不支持 volume 参数（仅支持 0%）")
+	}
 
 	if raw.Pitch != "" {
 		v, err := parseSignedPitch(strings.TrimSpace(raw.Pitch))
@@ -96,12 +112,25 @@ func NormalizeParams(raw RawParams, defaultVoice string) (Params, error) {
 		}
 		p.Pitch = v
 	}
+	if isMili && !zeroPitchValue(p.Pitch) {
+		return Params{}, errBad("mili 引擎不支持 pitch 参数（仅支持 0Hz/0%）")
+	}
 
 	if f := strings.TrimSpace(raw.Format); f != "" {
 		if !formatNames[f] {
-			return Params{}, errBad("format 不支持：" + f + "，可选 mp3、mp3-hq、webm")
+			return Params{}, errBad("format 不支持：" + f + "，可选 mp3、mp3-hq、webm、wav")
 		}
-		p.Format = f
+		if isMili {
+			if f != FormatWAV {
+				return Params{}, errBad("mili 引擎仅支持 format=wav（省略时默认 wav）")
+			}
+			p.Format = FormatWAV
+		} else {
+			if f == FormatWAV {
+				return Params{}, errBad("format=wav 仅 mili 引擎支持")
+			}
+			p.Format = f
+		}
 	}
 
 	if st := strings.ToLower(strings.TrimSpace(raw.Stream)); st != "" {
@@ -119,10 +148,28 @@ func NormalizeParams(raw RawParams, defaultVoice string) (Params, error) {
 
 // ContentType 返回该输出格式对应的 MIME 类型。
 func (p Params) ContentType() string {
-	if p.Format == FormatWebM {
+	switch p.Format {
+	case FormatWebM:
 		return "audio/webm"
+	case FormatWAV:
+		return "audio/wav"
+	default:
+		return "audio/mpeg"
 	}
-	return "audio/mpeg"
+}
+
+func zeroPercentValue(s string) bool {
+	v, err := parseSignedPercent(s)
+	return err == nil && v == 0
+}
+
+func zeroPitchValue(s string) bool {
+	m := pitchRe.FindStringSubmatch(s)
+	if m == nil {
+		return false
+	}
+	v, err := strconv.Atoi(m[2])
+	return err == nil && v == 0
 }
 
 func parseSpeed(s string) (int, error) {

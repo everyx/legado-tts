@@ -168,7 +168,7 @@ func (s *Synthesizer) runFlight(flightCtx context.Context, f *flight, prep prepa
 	}()
 
 	// 二次缓存确认：堵住“首次 Get miss → 另一 flight 刚 Put 完”的窗口。
-	if data, ok := s.safeCacheGet(prep.key); ok {
+	if data, ok := s.safeCacheGet(prep.key); ok && s.validCachedAudio(p.Format, data) {
 		s.finishFlight(f, data, true, nil)
 		return
 	}
