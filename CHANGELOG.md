@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.0](https://github.com/everyx/legado-tts/compare/v0.4.0...v0.5.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **voice:** voice 参数不再接受无前缀的 Edge 音色，必须使用 `edge-<Edge音色ID>` 或 `mili-<mili音色名>`；DEFAULT_VOICE、/voices 返回的 shortName、preset 默认音色同步改为前缀形式；Edge TTS 缓存 key 改为规范前缀 voice，旧无前缀缓存不再命中。
+
+### Features
+
+* **httpapi:** 接入 mili 独立引擎路由与静态音色 ([beda7f9](https://github.com/everyx/legado-tts/commit/beda7f9af394069567abba3a50d52b1b1c138aea))
+* **mili:** 增加模型下载命令并简化模型/库路径解析 ([321a603](https://github.com/everyx/legado-tts/commit/321a603aa70dacd0c06fa04321178a6de6734e16))
+* **mili:** 新增 mili-ffi 原生 Rust C ABI 库 ([b05e09f](https://github.com/everyx/legado-tts/commit/b05e09f1bfef7269ac62b288224d2e5baa3a546a))
+* **mili:** 通过 purego 加载原生引擎并支持取消/关闭 ([4404d69](https://github.com/everyx/legado-tts/commit/4404d69a7bd94c62d5ae7b4a3fec1ee8da0320aa))
+* **preset:** 增加阅读可导入的交互式预设命令 ([7d3ca5b](https://github.com/everyx/legado-tts/commit/7d3ca5b02ac5bb781dfd9704dbcaaf6818c27801))
+* **tts:** 支持 WAV 输出与纯文本 Streamer ([b29ca7f](https://github.com/everyx/legado-tts/commit/b29ca7f79d35b7339e13ce48ff76271bca901f7e))
+* **voice:** 统一使用引擎前缀 voice 标识 ([5dc748c](https://github.com/everyx/legado-tts/commit/5dc748c5bd7074b9b0ecdb704f2c869152b1f439))
+
 ## [0.4.0](https://github.com/everyx/legado-tts/compare/v0.3.0...v0.4.0) (2026-12-25)
 
 
