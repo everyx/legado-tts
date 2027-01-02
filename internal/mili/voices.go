@@ -1,6 +1,9 @@
 package mili
 
-import "github.com/everyx/legado-tts/internal/voices"
+import (
+	"github.com/everyx/legado-tts/internal/voiceid"
+	"github.com/everyx/legado-tts/internal/voices"
+)
 
 // VoiceEntries maps base mili voice names to legado /voices DTOs with the mili- prefix.
 func VoiceEntries(base []string) []voices.Voice {
@@ -14,10 +17,10 @@ func VoiceEntries(base []string) []voices.Voice {
 			gender = "Male"
 		}
 		out = append(out, voices.Voice{
-			ShortName:          VoicePrefix + name,
+			ShortName:          voiceid.Mili(name),
 			Gender:             gender,
 			Locale:             "zh-CN",
-			FriendlyName:       VoicePrefix + name,
+			FriendlyName:       voiceid.Mili(name),
 			ContentCategories:  []string{"General"},
 			VoicePersonalities: []string{},
 		})

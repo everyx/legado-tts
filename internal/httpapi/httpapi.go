@@ -15,8 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/everyx/legado-tts/internal/mili"
 	"github.com/everyx/legado-tts/internal/tts"
+	"github.com/everyx/legado-tts/internal/voiceid"
 	"github.com/everyx/legado-tts/internal/voices"
 )
 
@@ -137,15 +137,15 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	isMili := mili.IsVoice(params.Voice)
+	isMili := params.Engine == voiceid.EngineMili
 	var synth *tts.Synthesizer
 	maxRunes := s.cfg.MaxTextRunes
 	if isMili {
 		if s.cfg.MiliSynthesizer == nil {
-			writeErr(w, http.StatusBadRequest, "mili 引擎未启用（请配置 MILI_LIB_PATH 和 MILI_MODELS_DIR）")
+			writeErr(w, http.StatusBadRequest, "mili 引擎未启用（检查 MILI_ENABLED、原生库与模型，见 /healthz）")
 			return
 		}
-		base := mili.BaseVoice(params.Voice)
+		base := params.BaseVoice
 		if !containsString(s.cfg.MiliVoices, base) {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("音色 %s 不存在，见 /voices", params.Voice))
 			return
@@ -330,7 +330,7 @@ func rawFromValues(get func(string) string) rawRequest {
 }
 
 func (s *Server) synthForParams(params tts.Params) *tts.Synthesizer {
-	if mili.IsVoice(params.Voice) && s.cfg.MiliSynthesizer != nil {
+	if params.Engine == voiceid.EngineMili && s.cfg.MiliSynthesizer != nil {
 		return s.cfg.MiliSynthesizer
 	}
 	return s.cfg.Synthesizer

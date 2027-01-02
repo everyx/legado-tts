@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/everyx/legado-tts/internal/voiceid"
 	edge_tts "github.com/wujunwei928/edge-tts-go/edge_tts"
 )
 
@@ -69,16 +70,20 @@ func NewEdgeFetcher(proxy string) Fetcher {
 		}
 		out := make([]Voice, 0, len(list))
 		for _, v := range list {
-			out = append(out, Voice{
-				ShortName:          v.ShortName,
-				Gender:             v.Gender,
-				Locale:             v.Locale,
-				FriendlyName:       v.FriendlyName,
-				ContentCategories:  v.VoiceTag.ContentCategories,
-				VoicePersonalities: v.VoiceTag.VoicePersonalities,
-			})
+			out = append(out, edgeVoice(v))
 		}
 		return out, nil
+	}
+}
+
+func edgeVoice(v edge_tts.Voice) Voice {
+	return Voice{
+		ShortName:          voiceid.Edge(v.ShortName),
+		Gender:             v.Gender,
+		Locale:             v.Locale,
+		FriendlyName:       v.FriendlyName,
+		ContentCategories:  v.VoiceTag.ContentCategories,
+		VoicePersonalities: v.VoiceTag.VoicePersonalities,
 	}
 }
 
@@ -123,7 +128,7 @@ func (s *Service) refreshDueLocked(now time.Time) bool {
 	return now.Sub(s.fetchedAt) > ttl
 }
 
-// Check 在已有缓存时判断音色是否存在；无缓存（或缓存为空）时 known=false 表示无法判断。
+// Check 在已有缓存时判断规范音色 ID（edge-*/mili-*）是否存在；无缓存（或缓存为空）时 known=false 表示无法判断。
 // 仅静态回退态下，未命中的非静态音色也返回 known=false（放行 Edge 音色校验）。
 func (s *Service) Check(name string) (known, exists bool) {
 	s.mu.Lock()

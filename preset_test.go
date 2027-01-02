@@ -20,7 +20,7 @@ func decodePresetOutput(t *testing.T, b []byte) map[string]any {
 }
 
 func TestBuildLegadoPreset(t *testing.T) {
-	p, err := buildLegadoPreset("https://tts.example.com", "", []string{"zh-CN-YunxiNeural", "mili-suqing"}, "mili-suqing")
+	p, err := buildLegadoPreset("https://tts.example.com", "", []string{"edge-zh-CN-YunxiNeural", "mili-suqing"}, "mili-suqing")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestBuildLegadoPreset(t *testing.T) {
 	if sel.Name != "音色" || sel.Type != "select" || sel.Default != "mili-suqing" || sel.Action != "syncVoiceVar()" {
 		t.Fatalf("select=%+v", sel)
 	}
-	if len(sel.Chars) != 2 || sel.Chars[0] != "zh-CN-YunxiNeural" || sel.Chars[1] != "mili-suqing" {
+	if len(sel.Chars) != 2 || sel.Chars[0] != "edge-zh-CN-YunxiNeural" || sel.Chars[1] != "mili-suqing" {
 		t.Fatalf("chars=%v", sel.Chars)
 	}
 	if p.LoginUI[1].Name != "Token" || p.LoginUI[1].Type != "password" || p.LoginUI[1].Default != "" {
@@ -107,19 +107,22 @@ func TestParsePresetVoices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(voices) != len(defaultPresetVoices) || voices[0] != defaultPresetVoices[0] {
+	if len(voices) != 5 || voices[0] != "edge-zh-CN-XiaoxiaoNeural" || voices[1] != "edge-zh-CN-YunxiNeural" || voices[2] != "mili-suqing" || voices[3] != "mili-linxi" || voices[4] != "mili-luchuan" {
 		t.Fatalf("default voices=%v", voices)
 	}
+	if _, err := parsePresetVoices("", "zh-CN-XiaoyiNeural"); err == nil {
+		t.Fatal("unprefixed selected voice should fail")
+	}
 
-	voices, err = parsePresetVoices(" a-voice,a-voice,b-voice ", "c-voice")
+	voices, err = parsePresetVoices(" edge-a-voice,edge-a-voice,mili-b-voice ", "edge-c-voice")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(voices) != 3 || voices[0] != "c-voice" || voices[1] != "a-voice" || voices[2] != "b-voice" {
+	if len(voices) != 3 || voices[0] != "edge-c-voice" || voices[1] != "edge-a-voice" || voices[2] != "mili-b-voice" {
 		t.Fatalf("voices=%v", voices)
 	}
 
-	for _, raw := range []string{"a-voice,,b-voice", "bad voice", "a"} {
+	for _, raw := range []string{"edge-a-voice,,edge-b-voice", "bad voice", "edge-a", "zh-CN-XiaoyiNeural"} {
 		if _, err := parsePresetVoices(raw, ""); err == nil {
 			t.Fatalf("parsePresetVoices(%q) should fail", raw)
 		}
@@ -128,7 +131,7 @@ func TestParsePresetVoices(t *testing.T) {
 
 func TestRunPresetStdout(t *testing.T) {
 	var buf bytes.Buffer
-	if err := runPreset([]string{"--base-url", "https://tts.example.com/", "--voices", "zh-CN-YunxiNeural,mili-suqing", "--voice", "mili-suqing"}, &buf); err != nil {
+	if err := runPreset([]string{"--base-url", "https://tts.example.com/", "--voices", "edge-zh-CN-YunxiNeural,mili-suqing", "--voice", "mili-suqing"}, &buf); err != nil {
 		t.Fatal(err)
 	}
 	got := decodePresetOutput(t, buf.Bytes())
@@ -274,6 +277,8 @@ func TestRunPresetRejectsInvalidInput(t *testing.T) {
 		{"--base-url", "https://tts.example.com", "--token", "a\rb"},
 		{"--base-url", "https://tts.example.com", "--token", "a\x00b"},
 		{"--base-url", "https://tts.example.com", "--voices", "bad voice"},
+		{"--base-url", "https://tts.example.com", "--voices", "zh-CN-XiaoyiNeural"},
+		{"--base-url", "https://tts.example.com", "--voice", "zh-CN-XiaoyiNeural"},
 		{"--base-url", "https://tts.example.com", "--picker"},
 	}
 	for _, args := range cases {

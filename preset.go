@@ -10,9 +10,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/everyx/legado-tts/internal/voiceid"
 )
 
 type legadoPreset struct {
@@ -32,14 +33,12 @@ type legadoLoginUIField struct {
 }
 
 var defaultPresetVoices = []string{
-	"zh-CN-XiaoxiaoNeural",
-	"zh-CN-YunxiNeural",
-	"mili-suqing",
-	"mili-linxi",
-	"mili-luchuan",
+	voiceid.Edge("zh-CN-XiaoxiaoNeural"),
+	voiceid.Edge("zh-CN-YunxiNeural"),
+	voiceid.Mili("suqing"),
+	voiceid.Mili("linxi"),
+	voiceid.Mili("luchuan"),
 }
-
-var presetVoicePattern = regexp.MustCompile(`^[A-Za-z0-9-]{2,64}$`)
 
 // runPreset generates an importable legado HttpTTS preset whose loginUi exposes the
 // voice dropdown and token field on long-press/selection.
@@ -54,11 +53,11 @@ func runPreset(args []string, stdout io.Writer) error {
 	fs.StringVar(&baseURL, "base-url", "http://localhost:8080", "服务根地址（如 https://tts.example.com）")
 	fs.StringVar(&token, "token", "", "可选鉴权 token；默认读取环境变量 AUTH_TOKEN；为空时 Token 输入框不预填")
 	fs.StringVar(&voice, "voice", "", "默认选中的音色；为空时取 --voices 第一项；不在 --voices 中会自动补入首位")
-	fs.StringVar(&voicesRaw, "voices", "", "逗号分隔的长按音色下拉选项（默认 zh-CN-XiaoxiaoNeural,zh-CN-YunxiNeural,mili-suqing,mili-linxi,mili-luchuan）")
+	fs.StringVar(&voicesRaw, "voices", "", "逗号分隔的长按音色下拉选项（默认 "+strings.Join(defaultPresetVoices, ",")+"）")
 	fs.StringVar(&output, "output", "", "写入文件（权限 0600）；不传则写标准输出")
 	fs.StringVar(&output, "o", "", "同 --output")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "用法：legado-tts preset [--base-url URL] [--token TOKEN] [--voice VOICE] [--voices VOICES] [--output FILE|-o FILE]\n\n生成 legado 可导入的 HttpTTS JSON 预设：长按/选中引擎弹出音色下拉与 Token 输入，url 引用所选音色，header 动态携带 Token。\n例：AUTH_TOKEN=... legado-tts preset --base-url https://tts.example.com --voice mili-suqing -o preset.json\n    legado-tts preset --base-url https://tts.example.com --voices zh-CN-YunxiNeural,mili-suqing -o preset.json\n\n选项：\n")
+		fmt.Fprintf(fs.Output(), "用法：legado-tts preset [--base-url URL] [--token TOKEN] [--voice VOICE] [--voices VOICES] [--output FILE|-o FILE]\n\n生成 legado 可导入的 HttpTTS JSON 预设：长按/选中引擎弹出音色下拉与 Token 输入，url 引用所选音色，header 动态携带 Token。\n例：AUTH_TOKEN=... legado-tts preset --base-url https://tts.example.com --voice mili-suqing -o preset.json\n    legado-tts preset --base-url https://tts.example.com --voices edge-zh-CN-YunxiNeural,mili-suqing -o preset.json\n\n选项：\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -90,11 +89,19 @@ func runPreset(args []string, stdout io.Writer) error {
 		}
 	}
 	voice = strings.TrimSpace(voice)
-	voices, err := parsePresetVoices(voicesRaw, voice)
+	selectedVoice := ""
+	if voice != "" {
+		id, err := voiceid.Parse(voice)
+		if err != nil {
+			return fmt.Errorf("--voice 不合法：%w", err)
+		}
+		selectedVoice = id.String()
+	}
+	voices, err := parsePresetVoices(voicesRaw, selectedVoice)
 	if err != nil {
 		return err
 	}
-	defaultVoice := voice
+	defaultVoice := selectedVoice
 	if defaultVoice == "" {
 		defaultVoice = voices[0]
 	}
@@ -158,6 +165,13 @@ func writePresetFile(path string, data []byte) error {
 }
 
 func parsePresetVoices(raw, selected string) ([]string, error) {
+	if selected != "" {
+		id, err := voiceid.Parse(selected)
+		if err != nil {
+			return nil, fmt.Errorf("音色不合法：%q（%w）", selected, err)
+		}
+		selected = id.String()
+	}
 	var voices []string
 	if strings.TrimSpace(raw) == "" {
 		voices = append(voices, defaultPresetVoices...)
@@ -167,7 +181,11 @@ func parsePresetVoices(raw, selected string) ([]string, error) {
 			if v == "" {
 				return nil, fmt.Errorf("--voices 包含空项：%q", raw)
 			}
-			voices = append(voices, v)
+			id, err := voiceid.Parse(v)
+			if err != nil {
+				return nil, fmt.Errorf("音色不合法：%q（%w）", v, err)
+			}
+			voices = append(voices, id.String())
 		}
 	}
 	if selected != "" {
@@ -185,9 +203,6 @@ func parsePresetVoices(raw, selected string) ([]string, error) {
 	seen := make(map[string]bool, len(voices))
 	out := make([]string, 0, len(voices))
 	for _, v := range voices {
-		if !presetVoicePattern.MatchString(v) {
-			return nil, fmt.Errorf("音色不合法：%q", v)
-		}
 		if seen[v] {
 			continue
 		}

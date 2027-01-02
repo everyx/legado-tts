@@ -3,9 +3,9 @@ package tts
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/everyx/legado-tts/internal/mili"
+	"github.com/everyx/legado-tts/internal/voiceid"
 )
 
 // MiliStreamer adapts mili.Engine to the per-chunk Streamer interface.
@@ -25,8 +25,11 @@ func (m *MiliStreamer) Stream(ctx context.Context, text string, p Params) ([]byt
 	if m == nil || m.engine == nil {
 		return nil, &Error{Kind: KindUpstream, Msg: "mili 引擎未初始化"}
 	}
-	if !strings.HasPrefix(p.Voice, mili.VoicePrefix) {
+	if p.Engine != voiceid.EngineMili {
 		return nil, &Error{Kind: KindBadRequest, Msg: "mili 音色必须以 mili- 开头"}
+	}
+	if err := validateParamsVoice(p); err != nil {
+		return nil, err
 	}
 	if p.Format != FormatWAV {
 		return nil, &Error{Kind: KindBadRequest, Msg: "mili 引擎仅支持 format=wav"}
@@ -44,7 +47,7 @@ func (m *MiliStreamer) Stream(ctx context.Context, text string, p Params) ([]byt
 	speed := 1.0 + float32(v)/100.0
 	data, err := m.engine.Synthesize(ctx, mili.Request{
 		Text:       text,
-		Voice:      mili.BaseVoice(p.Voice),
+		Voice:      p.BaseVoice,
 		Speed:      speed,
 		PitchShift: 0,
 		Seed:       0,

@@ -19,7 +19,7 @@ func TestRealEdge(t *testing.T) {
 	}
 	streamer := &tts.EdgeStreamer{DialTimeout: 20 * time.Second}
 	synth := tts.New(tts.Config{
-		DefaultVoice:   "zh-CN-YunxiNeural",
+		DefaultVoice:   "edge-zh-CN-YunxiNeural",
 		MaxTextRunes:   8000,
 		ChunkMaxRunes:  12,
 		ChunkBytes:     4096,
@@ -28,7 +28,7 @@ func TestRealEdge(t *testing.T) {
 		ChunkTimeout:   30 * time.Second,
 	}, streamer)
 
-	params, err := tts.NormalizeParams(tts.RawParams{Speed: "15", Voice: "zh-CN-YunxiNeural"}, "zh-CN-YunxiNeural")
+	params, err := tts.NormalizeParams(tts.RawParams{Speed: "15", Voice: "edge-zh-CN-YunxiNeural"}, "edge-zh-CN-YunxiNeural")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,8 +48,10 @@ func TestRealEdge(t *testing.T) {
 	t.Logf("synthesized %d chunks, %d bytes, rate %s", res.Chunks, len(res.Audio), res.EffectiveRate)
 
 	// 不存在音色 → 归类为参数错误，不重试
-	bad := params
-	bad.Voice = "zh-CN-NotExistNeural"
+	bad, err := tts.NormalizeParams(tts.RawParams{Voice: "edge-zh-CN-NotExistNeural"}, "edge-zh-CN-YunxiNeural")
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = synth.Synthesize(ctx, "测试", bad)
 	var e *tts.Error
 	if !errors.As(err, &e) || e.Kind != tts.KindBadRequest {
@@ -57,7 +59,7 @@ func TestRealEdge(t *testing.T) {
 	}
 
 	// webm 单段可用
-	pWebm, err := tts.NormalizeParams(tts.RawParams{Format: "webm", Voice: "zh-CN-YunxiNeural"}, "zh-CN-YunxiNeural")
+	pWebm, err := tts.NormalizeParams(tts.RawParams{Format: "webm", Voice: "edge-zh-CN-YunxiNeural"}, "edge-zh-CN-YunxiNeural")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +82,7 @@ func TestRealEdge(t *testing.T) {
 
 	// 流式合成：应更早拿到首字节，且完整输出可解码
 	text := "第一句用于流式测试。第二句继续输出内容。第三句带 & 和 <符号>。第四句收尾。"
-	pStream, err := tts.NormalizeParams(tts.RawParams{Speed: "10", Voice: "zh-CN-YunxiNeural", Stream: "1"}, "zh-CN-YunxiNeural")
+	pStream, err := tts.NormalizeParams(tts.RawParams{Speed: "10", Voice: "edge-zh-CN-YunxiNeural", Stream: "1"}, "edge-zh-CN-YunxiNeural")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,9 +9,6 @@ import (
 	"time"
 )
 
-// VoicePrefix is the legado-facing voice namespace for the mili engine.
-const VoicePrefix = "mili-"
-
 // SystemLibraryName is the bare soname handed to the OS dynamic loader when MILI_LIB_PATH
 // is not set.
 const SystemLibraryName = "libmili_ffi.so"
@@ -111,19 +108,6 @@ type Engine interface {
 	Fingerprint() (string, error)
 	Healthy() bool
 	Close() error
-}
-
-// IsVoice reports whether voice belongs to the mili namespace (case-sensitive lowercase prefix).
-func IsVoice(voice string) bool {
-	return strings.HasPrefix(voice, VoicePrefix)
-}
-
-// BaseVoice strips the mili- prefix from a mili voice name.
-func BaseVoice(voice string) string {
-	if IsVoice(voice) {
-		return voice[len(VoicePrefix):]
-	}
-	return voice
 }
 
 // IsClosedError reports whether err is a closed-engine error.

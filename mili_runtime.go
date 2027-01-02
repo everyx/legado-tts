@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/everyx/legado-tts/internal/mili"
+	"github.com/everyx/legado-tts/internal/voiceid"
 )
 
 type miliRuntime struct {
@@ -29,6 +30,11 @@ func defaultMiliResolvers() miliResolvers {
 	}
 }
 
+func isMiliVoiceID(v string) bool {
+	id, err := voiceid.Parse(v)
+	return err == nil && id.Engine == voiceid.EngineMili
+}
+
 // resolveMiliRuntime implements the MILI_ENABLED=auto|on|off and explicit-path decision table.
 func resolveMiliRuntime(cfg config, r miliResolvers) (miliRuntime, error) {
 	mode := strings.ToLower(strings.TrimSpace(cfg.MiliMode))
@@ -37,7 +43,7 @@ func resolveMiliRuntime(cfg config, r miliResolvers) (miliRuntime, error) {
 
 	switch mode {
 	case "off":
-		if mili.IsVoice(cfg.DefaultVoice) {
+		if isMiliVoiceID(cfg.DefaultVoice) {
 			return rt, errors.New("DEFAULT_VOICE 是 mili 音色但 MILI_ENABLED=off")
 		}
 		return rt, nil
@@ -77,7 +83,7 @@ func resolveMiliRuntime(cfg config, r miliResolvers) (miliRuntime, error) {
 	if mode == "on" && !enabled {
 		return rt, fmt.Errorf("MILI_ENABLED=on 但 mili 依赖不可用：原生库=%v，模型目录 %s=%v；可运行 legado-tts download-mili-models 并确保 libmili_ffi.so 可被系统加载器找到", libErr, modelsDir, modelsErr)
 	}
-	if !enabled && mili.IsVoice(cfg.DefaultVoice) {
+	if !enabled && isMiliVoiceID(cfg.DefaultVoice) {
 		return rt, errors.New("DEFAULT_VOICE 是 mili 音色但 mili 引擎未启用（未找到可用原生库或模型；可运行 legado-tts download-mili-models 下载模型）")
 	}
 	return rt, nil

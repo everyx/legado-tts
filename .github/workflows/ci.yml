@@ -32,7 +32,7 @@ jobs:
       - run: /tmp/legado-tts download-mili-models --models-dir /tmp/mili-download-smoke
       - name: Preset command smoke
         run: |
-          /tmp/legado-tts preset --base-url https://tts.example.com --voices zh-CN-YunxiNeural,mili-suqing --voice mili-suqing > /tmp/preset.json
+          /tmp/legado-tts preset --base-url https://tts.example.com --voices edge-zh-CN-YunxiNeural,mili-suqing --voice mili-suqing > /tmp/preset.json
           python3 - <<'PY'
           import json
           p = json.load(open('/tmp/preset.json'))
@@ -40,6 +40,7 @@ jobs:
           assert 'source.getLoginInfoMap' in p['url'] and 'source.getLoginInfoMap' in p['header'], p
           assert [row['name'] for row in p['loginUi']] == ['音色', 'Token'], p
           assert p['loginUi'][0]['default'] == 'mili-suqing', p
+          assert p['loginUi'][0]['chars'] == ['edge-zh-CN-YunxiNeural', 'mili-suqing'], p
           assert p['loginUi'][0]['action'] == 'syncVoiceVar()', p
           assert 'putVariable' in p['loginUrl'], p
           print('preset smoke ok')

@@ -1,13 +1,17 @@
 package tts
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/everyx/legado-tts/internal/voiceid"
+)
 
 func TestNormalizeParamsDefaults(t *testing.T) {
-	p, err := NormalizeParams(RawParams{}, "zh-CN-XiaoxiaoNeural")
+	p, err := NormalizeParams(RawParams{}, "edge-zh-CN-XiaoxiaoNeural")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Params{Voice: "zh-CN-XiaoxiaoNeural", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatMP3}
+	want := Params{Engine: voiceid.EngineEdge, Voice: "edge-zh-CN-XiaoxiaoNeural", BaseVoice: "zh-CN-XiaoxiaoNeural", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatMP3}
 	if p != want {
 		t.Fatalf("got %+v want %+v", p, want)
 	}
@@ -42,7 +46,7 @@ func TestNormalizeParamsSpeedAndRate(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			p, err := NormalizeParams(c.raw, "zh-CN-YunxiNeural")
+			p, err := NormalizeParams(c.raw, "edge-zh-CN-YunxiNeural")
 			if c.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got %+v", p)
@@ -61,32 +65,32 @@ func TestNormalizeParamsSpeedAndRate(t *testing.T) {
 
 func TestNormalizeParamsOther(t *testing.T) {
 	p, err := NormalizeParams(RawParams{
-		Voice:  " zh-CN-XiaoyiNeural ",
+		Voice:  " edge-zh-CN-XiaoyiNeural ",
 		Volume: "-20%",
 		Pitch:  "-5hz",
 		Format: "mp3-hq",
-	}, "zh-CN-XiaoxiaoNeural")
+	}, "edge-zh-CN-XiaoxiaoNeural")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Voice != "zh-CN-XiaoyiNeural" || p.Volume != "-20%" || p.Pitch != "-5Hz" || p.Format != "mp3-hq" {
+	if p.Engine != voiceid.EngineEdge || p.Voice != "edge-zh-CN-XiaoyiNeural" || p.BaseVoice != "zh-CN-XiaoyiNeural" || p.Volume != "-20%" || p.Pitch != "-5Hz" || p.Format != "mp3-hq" {
 		t.Fatalf("unexpected params %+v", p)
 	}
-	if _, err := NormalizeParams(RawParams{Pitch: "+10%"}, "zh-CN-YunxiNeural"); err != nil {
+	if _, err := NormalizeParams(RawParams{Pitch: "+10%"}, "edge-zh-CN-YunxiNeural"); err != nil {
 		t.Fatalf("pitch percent should be allowed: %v", err)
 	}
-	if _, err := NormalizeParams(RawParams{Format: "wav"}, "zh-CN-YunxiNeural"); err == nil {
+	if _, err := NormalizeParams(RawParams{Format: "wav"}, "edge-zh-CN-YunxiNeural"); err == nil {
 		t.Fatal("wav should be rejected")
 	}
-	for _, bad := range []string{"zh'><x", "a b", "x", "a/b", "zh-CN-YunxiNeural;drop"} {
-		if _, err := NormalizeParams(RawParams{Voice: bad}, "zh-CN-YunxiNeural"); err == nil {
+	for _, bad := range []string{"zh'><x", "a b", "x", "a/b", "edge-zh-CN-YunxiNeural;drop", "zh-CN-XiaoyiNeural", "EDGE-zh-CN-XiaoyiNeural", "MILI-suqing", "mili-", "edge-"} {
+		if _, err := NormalizeParams(RawParams{Voice: bad}, "edge-zh-CN-YunxiNeural"); err == nil {
 			t.Fatalf("voice %q should be rejected", bad)
 		}
 	}
-	if _, err := NormalizeParams(RawParams{Voice: "zh-CN-YunxiNeural"}, "zh-CN-YunxiNeural"); err != nil {
-		t.Fatalf("valid voice rejected: %v", err)
+	if p, err := NormalizeParams(RawParams{Voice: "mili-suqing"}, "edge-zh-CN-YunxiNeural"); err != nil || p.Engine != voiceid.EngineMili || p.BaseVoice != "suqing" || p.Voice != "mili-suqing" || p.Format != FormatWAV {
+		t.Fatalf("mili voice rejected or wrong params: %+v err=%v", p, err)
 	}
-	if _, err := NormalizeParams(RawParams{Volume: "loud"}, "zh-CN-YunxiNeural"); err == nil {
+	if _, err := NormalizeParams(RawParams{Volume: "loud"}, "edge-zh-CN-YunxiNeural"); err == nil {
 		t.Fatal("bad volume accepted")
 	}
 }
@@ -97,5 +101,25 @@ func TestContentType(t *testing.T) {
 	}
 	if (Params{Format: FormatWebM}).ContentType() != "audio/webm" {
 		t.Fatal("webm content type")
+	}
+}
+
+func TestValidateParamsVoiceConsistency(t *testing.T) {
+	p, err := NormalizeParams(RawParams{Voice: "edge-zh-CN-YunxiNeural"}, "edge-zh-CN-XiaoxiaoNeural")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateParamsVoice(p); err != nil {
+		t.Fatalf("valid params rejected: %v", err)
+	}
+	bad := p
+	bad.BaseVoice = "zh-CN-XiaoyiNeural"
+	if err := validateParamsVoice(bad); err == nil {
+		t.Fatal("mismatched BaseVoice should fail")
+	}
+	bad = p
+	bad.Engine = voiceid.EngineMili
+	if err := validateParamsVoice(bad); err == nil {
+		t.Fatal("mismatched Engine should fail")
 	}
 }

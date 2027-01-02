@@ -31,7 +31,7 @@ http://HOST:8080/tts?text={{encodeURIComponent(speakText)}}&speed={{speakSpeed}}
 
 - `{{}}` 由 legado 内嵌 JS 求值（`AnalyzeUrl.kt:223`），`speakText`/`speakSpeed` 是注入的绑定。`speakSpeed` 取值 5–50（`ttsSpeechRate` 0–45 加 5），倍率 = `speakSpeed/10`（0.5x–5x，默认 10 = 1.0x）；超出 2.0x 的部分在服务端截到 2.0x（见 §1.4）。**不要**在模板里写 `rate={{...}}%`：裸 `%` 会让 Go 的 `url.ParseQuery` 报 invalid URL escape 并整条丢掉 `rate`；要用 `rate` 就写 `rate={{...}}%25`。
 - `encodeURIComponent` 输出被 legado 判为已编码、不会再套一层；未编码的 `speakText` 会被二次处理，别用。
-- 音色固定就加 `&voice=zh-CN-YunxiNeural`（当前 `zh-CN` 可用：`zh-CN-XiaoxiaoNeural`、`zh-CN-XiaoyiNeural`、`zh-CN-YunjianNeural`、`zh-CN-YunxiNeural`、`zh-CN-YunxiaNeural`、`zh-CN-YunyangNeural`）；不写用服务端 `DEFAULT_VOICE`。`volume`、`pitch`、`format` 同理可加（`format=mp3-hq` 等）。
+- 音色固定就加 `&voice=edge-zh-CN-YunxiNeural`（当前 `zh-CN` 可用：`edge-zh-CN-XiaoxiaoNeural`、`edge-zh-CN-XiaoyiNeural`、`edge-zh-CN-YunjianNeural`、`edge-zh-CN-YunxiNeural`、`edge-zh-CN-YunxiaNeural`、`edge-zh-CN-YunyangNeural`）；不写用服务端 `DEFAULT_VOICE`。`volume`、`pitch`、`format` 同理可加（`format=mp3-hq` 等）。
 - 其他字段：`contentType` 留空或 `audio/.*`（留空时 legado 不校验响应头；预设命令不写该选填字段）；`concurrentRate` 留 `0`；`header` 必须是 JSON 对象，鉴权时填 `{"Authorization":"Bearer <AUTH_TOKEN>"}`（`BaseSource.kt` 按 JSON map 解析，写裸文本会被丢弃）。若想立刻看到错误弹窗，可在 `loginCheckJs` 里对非 200 响应 `java.toast(result.body.string())`。
 - 长文本或 nginx 默认 8KB 请求行放不下时改用 POST（legado 的 URL 选项，`body` 用 JS `JSON.stringify` 保引号和换行；求值顺序是先替换 `{{}}` 再解析选项 JSON，`AnalyzeUrl.initUrl`，所以可行）：
 
@@ -40,7 +40,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 ```
 
   表单 body 不要配 `encodeURIComponent`：legado 判定「未编码」时会把 `%XX` 再编码成 `%25XX`，念出来是乱码。
-- 预设命令：`legado-tts preset [--base-url URL] [--token TOKEN] [--voice VOICE] [--voices VOICES] [--output FILE|-o FILE]` 直接输出 legado `HttpTTS` 可导入的交互式预设（总是带 `loginUi`，无固定单音色模式）：利用 legado `HttpTTS` 旧版表单登录能力——`SpeakEngineDialog` 对 `hasLoginCapability()`（`loginUrl` 或 `loginUi` 非空，`SpeakEngineDialog.kt:61`）的引擎长按/点击进入 `SourceLoginActivity`，`SourceLoginDialog` 按 `RowUi.type` 渲染 `select`（`SourceLoginDialog.kt:429-497`）与 `password`（`SourceLoginDialog.kt:367-428`），保存时写入 `loginInfo`；`HttpTTS` 的 `header` 支持内联 JS（`BaseSource.getHeaderMap` 调 `evalJS`，绑定含 `source`）。输出字段只有 `name`/`url`/`header`/`loginUi`/`loginUrl`：`loginUi` 仅两项——`音色` select（`--voices`，默认 5 个 Edge/mili 音色，`--voice` 为 `default`，不在选项时补入首位，`action:"syncVoiceVar()"`）与 `Token` password（`--token`/`AUTH_TOKEN` 有值时写入 `default`，否则留空由用户在弹窗填写）；`url` 的 POST body 用 `"voice":"{{source.getLoginInfoMap().get('音色')}}"` 引用下拉值；`header` 用 `@js:` 从 `source.getLoginInfoMap().get('Token')` 动态拼 `Authorization: Bearer`（空 Token 返回 `{}`）。`loginUrl` 定义 `syncVoiceVar()`/`login()` 将当前音色写入 `source.putVariable`（`BaseSource.kt:355-369`）；因为 legado 的 TTS 文件缓存 key 含 `sourceVariable`（`HttpReadAloudService.kt:147-168, 323-326, 880`），切换音色时 select 的 `action` 与保存时 `login()` 会同步变量，避免复用旧音色缓存（legado 默认引擎用 `clearTtsCache` 解决同类问题）。无需为每个音色生成独立引擎；不写 `id`/`contentType`/`concurrentRate`/`pauseDuration` 等选填字段（legado `HttpTTS.fromJsonDoc` 仅 `name`/`url` 为必需；`contentType` 缺省即不校验响应头，MP3/WAV 由 Media3 嗅探）。单次只生成单个引擎对象（无 `id`），重复导入会新增同名引擎而非覆盖（文档提示先删旧引擎），同时避免 legado 数组导入无 `id` 时同一毫秒生成重复主键被 Room REPLACE 覆盖。`--base-url` 归一时拒绝 query/fragment/逗号/userinfo/非法端口，保留 `%2F` 等编码路径，并按大小写不敏感拒绝 `@js:`/`<js>`（含 percent-encoded 解码后形式），避免生成被 Legado `AnalyzeUrl.analyzeJs` 当作 JS 求值的规则；`-o` 用同目录 `0600` 临时文件+rename 原子替换，拒绝符号链接/目录，显式空 `--voices=`/`--output=` 与 `-o`/`--output` 同时出现报错，类 Unix 上权限 0600（Windows 仅只读位）。engine 不单独拆变量：服务端以 `voice` 前缀（`mili-*`）路由，下拉直接列完整音色 ID 可避免非法 engine/voice 组合。
+- 预设命令：`legado-tts preset [--base-url URL] [--token TOKEN] [--voice VOICE] [--voices VOICES] [--output FILE|-o FILE]` 直接输出 legado `HttpTTS` 可导入的交互式预设（总是带 `loginUi`，无固定单音色模式）：利用 legado `HttpTTS` 旧版表单登录能力——`SpeakEngineDialog` 对 `hasLoginCapability()`（`loginUrl` 或 `loginUi` 非空，`SpeakEngineDialog.kt:61`）的引擎长按/点击进入 `SourceLoginActivity`，`SourceLoginDialog` 按 `RowUi.type` 渲染 `select`（`SourceLoginDialog.kt:429-497`）与 `password`（`SourceLoginDialog.kt:367-428`），保存时写入 `loginInfo`；`HttpTTS` 的 `header` 支持内联 JS（`BaseSource.getHeaderMap` 调 `evalJS`，绑定含 `source`）。输出字段只有 `name`/`url`/`header`/`loginUi`/`loginUrl`：`loginUi` 仅两项——`音色` select（`--voices`，默认 5 个 Edge/mili 音色，`--voice` 为 `default`，不在选项时补入首位，`action:"syncVoiceVar()"`）与 `Token` password（`--token`/`AUTH_TOKEN` 有值时写入 `default`，否则留空由用户在弹窗填写）；`url` 的 POST body 用 `"voice":"{{source.getLoginInfoMap().get('音色')}}"` 引用下拉值；`header` 用 `@js:` 从 `source.getLoginInfoMap().get('Token')` 动态拼 `Authorization: Bearer`（空 Token 返回 `{}`）。`loginUrl` 定义 `syncVoiceVar()`/`login()` 将当前音色写入 `source.putVariable`（`BaseSource.kt:355-369`）；因为 legado 的 TTS 文件缓存 key 含 `sourceVariable`（`HttpReadAloudService.kt:147-168, 323-326, 880`），切换音色时 select 的 `action` 与保存时 `login()` 会同步变量，避免复用旧音色缓存（legado 默认引擎用 `clearTtsCache` 解决同类问题）。无需为每个音色生成独立引擎；不写 `id`/`contentType`/`concurrentRate`/`pauseDuration` 等选填字段（legado `HttpTTS.fromJsonDoc` 仅 `name`/`url` 为必需；`contentType` 缺省即不校验响应头，MP3/WAV 由 Media3 嗅探）。单次只生成单个引擎对象（无 `id`），重复导入会新增同名引擎而非覆盖（文档提示先删旧引擎），同时避免 legado 数组导入无 `id` 时同一毫秒生成重复主键被 Room REPLACE 覆盖。`--base-url` 归一时拒绝 query/fragment/逗号/userinfo/非法端口，保留 `%2F` 等编码路径，并按大小写不敏感拒绝 `@js:`/`<js>`（含 percent-encoded 解码后形式），避免生成被 Legado `AnalyzeUrl.analyzeJs` 当作 JS 求值的规则；`-o` 用同目录 `0600` 临时文件+rename 原子替换，拒绝符号链接/目录，显式空 `--voices=`/`--output=` 与 `-o`/`--output` 同时出现报错，类 Unix 上权限 0600（Windows 仅只读位）。engine 不单独拆变量：服务端以 `voice` 前缀（`edge-*` 走 Edge、`mili-*` 走 mili）路由，下拉直接列完整规范音色 ID（`--voices` 校验 `voiceid.Parse`）可避免非法 engine/voice 组合。
 
 ## 3. 接口
 
@@ -49,7 +49,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `text` | 必填 | 去首尾空白后为空 → 400；超 `MAX_TEXT_RUNES`（默认 8000）→ 413 |
-| `voice` | `DEFAULT_VOICE`，默认 `zh-CN-XiaoxiaoNeural` | 先过正则 `^[A-Za-z0-9-]{2,64}$`，不过 → 400（防 SSML 注入）；音色表可用时再查存在性，不存在 → 400 并提示查 `/voices`；音色表不可用时放行（上游对不存在音色回 close 1007，归为 400） |
+| `voice` | `DEFAULT_VOICE`，默认 `edge-zh-CN-XiaoxiaoNeural` | 必须带前缀：`edge-<Edge音色ID>` 或 `mili-<mili音色名>`（统一由 `internal/voiceid.Parse` 解析，无前缀/前缀大小写不对 → 400）；剥离前缀后的基础音色名需符合 `^[A-Za-z0-9-]{2,64}$`（防 SSML 注入）；服务端以规范前缀路由引擎并用 `BaseVoice` 调用上游；音色表可用时按规范 ID 查存在性，不存在 → 400 并提示查 `/voices`；音色表不可用时放行（上游对不存在音色回 close 1007，归为 400） |
 | `rate` | `+0%` | `^[+-]?\d+%$`，归一化带符号后截到 `[-50%, +100%]` |
 | `speed` | 无 | 整数（JSON 里 `10` / `10.0` 都接受）1–100，映射 `rate = (speed-10)*10 %` 再截到 `[-50%, +100%]`；与 `rate` 同时出现 → 400 |
 | `volume` | `+0%` | `^[+-]?\d+%$`，不截断，上游自己处理 |
@@ -60,7 +60,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 - URL 查询串里 `+` 解码成空格：`rate=+10%` → `" 10%"`，归一化时去空格再补 `+`；`rate=30%` → `+30%`。
 - 成功：`200`，Edge 为 `audio/mpeg` / `audio/webm`，mili 为 `audio/wav`；`Content-Length` 为精确字节数（整段缓冲后返回；mili 即使 `stream=1` 也走整段缓冲 WAV），`Cache-Control: no-store`，`X-Cache: HIT|MISS`，`X-Rate: <生效值>`（如 `+100%`）。
 - Edge `stream=1` 成功：`200`，`Transfer-Encoding: chunked`（HTTP/1.1，无 `Content-Length`），`X-Accel-Buffering: no`（让 nginx 不缓冲），每收到一帧音频就 `Flush()`；缓存命中时仍走完整响应（带 `Content-Length`）并标 `X-Cache: HIT`。写出首字节后再出错无法改状态码，直接中断连接（`http.ErrAbortHandler`）让客户端感知流被截断。mili 的 `stream=1` 不 chunked，仍返回带精确 `Content-Length` 的完整 WAV。
-- 失败：`Content-Type: text/plain; charset=utf-8`，一句可行动的中文（如 `音色 zh-CN-Xxx 不存在，见 /voices`），状态码按下表：
+- 失败：`Content-Type: text/plain; charset=utf-8`，一句可行动的中文（如 `音色 edge-zh-CN-Xxx 不存在，见 /voices`），状态码按下表：
 
 | 状态码 | 场景 |
 |---|---|
@@ -77,7 +77,9 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 
 返回扁平 DTO `[{shortName, gender, locale, friendlyName, contentCategories, personalities}]`（由库的 `Voice` 手工映射，库结构是 PascalCase 且 `ContentCategories` 嵌在 `VoiceTag` 下）；支持 `locale=zh-CN`、`q=` 过滤。
 
-缓存策略：内存缓存 24h，single-flight + 10s 超时（`ListVoicesContext(ctx, proxy)`）。过期后先返回旧值、后台异步刷新；刷新失败继续用旧值。无缓存时 `/tts` 不等刷新、只做 voice 正则校验；`/voices` 最多等 10s，仍无则 503 text/plain。实测当前共 309 个音色，`zh-CN` 只有 6 个（见 §2），音色存在性校验必须做——已下线音色合成会返回空音频（`NoAudioReceived`）。
+`/voices` 返回的 `shortName` 统一带引擎前缀：Edge 音色由 `NewEdgeFetcher` 包成 `edge-<原ShortName>`，mili 静态音色为 `mili-<base>`；`FriendlyName` 保留原始可读名。
+
+缓存策略：内存缓存 24h，single-flight + 10s 超时（`ListVoicesContext(ctx, proxy)`）。过期后先返回旧值、后台异步刷新；刷新失败继续用旧值。无缓存时 `/tts` 不等刷新、只做 `voiceid.Parse` 校验；`/voices` 最多等 10s，仍无则 503 text/plain。实测当前共 309 个音色，`zh-CN` 只有 6 个（见 §2），音色存在性校验必须做——已下线音色合成会返回空音频（`NoAudioReceived`）。
 
 ### 3.3 `GET /healthz`
 
@@ -155,7 +157,7 @@ stream=1 时：
 | 项 | 默认 | 说明 |
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` | 监听地址 |
-| `DEFAULT_VOICE` | `zh-CN-XiaoxiaoNeural` | 请求未带 voice 时使用 |
+| `DEFAULT_VOICE` | `edge-zh-CN-XiaoxiaoNeural` | 请求未带 voice 时使用；启动时由 `voiceid.Parse` 校验并归一化为 `edge-*`/`mili-*` 前缀形式 |
 | `PROXY` | 空 | 透传给 `SetProxy` / `ListVoices` |
 | `MAX_TEXT_RUNES` | 8000 | 超限 413 |
 | `CHUNK_BYTES` / `CHUNK_MAX_RUNES` | 4096 / 500 | 切段上限 |
@@ -182,7 +184,8 @@ stream=1 时：
 - 结构：
   - `main.go`：配置解析、装配、启动与优雅关闭
   - `internal/tts`：清洗、切段、转义、拼接、缓存、并发/重试（`retry.go` 请求级预算/统一重试/attempt 日志）、single-flight（`flight.go`）编排。上游调用抽象为可注入接口 `streamer interface { Stream(ctx, text string, p Params) ([]byte, error) }`，真实实现包 `edge_tts`，测试注入阻塞/超时/各类错误/带 ID3 的假实现
-  - `internal/voices`：DTO 映射、缓存、single-flight、校验
+  - `internal/voiceid`：统一 voice 前缀解析/归一化（`edge-*`/`mili-*`，无前缀拒绝）
+  - `internal/voices`：DTO 映射（Edge 音色返回 `edge-*`）、缓存、single-flight、校验
   - `internal/httpapi`：`/tts`、`/voices`、`/healthz`、鉴权、错误格式化
 - 测试：单测覆盖参数归一化（含 `speed`、`+`/空格、截断、`10.0`）、切段边界（实体跨边界、硬切、长句）、转义、错误响应契约（状态码 + `text/plain`）、ctx 超时后 goroutine 与许可回收、重试分类、ID3 剥离与拼接；并发测试带 `-race`；新增重试预算/截断判定/日志字段/合并共享（同 key 并发、流式边到边、二次缓存命中、取消、panic、有界回退、唯一临时文件）测试；`TestRealEdge` 真实调用（`-run RealEdge` 才跑）：单段、多段拼接、长文本、错误音色。
 
@@ -203,7 +206,7 @@ mili 作为**独立引擎**接入（不做 Edge fallback），Go 服务不引入
 
 ### 8.1 触发、协议与参数
 
-- 音色前缀 `mili-` 选择引擎（大小写敏感，`MILI-` 前缀 400）：`mili-suqing`、`mili-linxi`、`mili-luchuan`；`voice` 缺省时先代入 `DEFAULT_VOICE` 再判定引擎；`main` 启动校验 `DEFAULT_VOICE` 若为 mili 音色必须小写、mili 已启用且是上述三者之一。
+- 音色统一使用引擎前缀（大小写敏感）：`edge-<Edge音色ID>` 走 Edge，`mili-<base>` 走 mili（`mili-suqing`、`mili-linxi`、`mili-luchuan`）；无前缀或前缀大小写不对返回 400。`voiceid.Parse` 是唯一解析入口，`Params` 保存 `Engine`、规范 `Voice` 与 `BaseVoice`；`voice` 缺省时先代入 `DEFAULT_VOICE` 再解析；`main` 启动校验 `DEFAULT_VOICE` 必须是 `edge-*` 或 `mili-*`，若为 mili 音色还需 mili 已启用且是上述三者之一。
 - mili 参数：`format` 省略或 `wav`（其他 400）；`volume`/`pitch` 仅接受语义零值（解析后数值为 0，`0%`/`+0%`/`-0%`/`+0Hz` 等价），否则 400；`rate` 仍按全局规则归一化并映射到 `speed = 1 + rate%/100`（0.5–2.0）。
 - 响应始终 `200 + audio/wav + 精确 Content-Length`，即使请求带 `stream=1` 也不 chunked；`format=webm` 对 mili 返回 400。mili 纯标点/无发音内容返回 400（不返回静音 WAV）。
 - Legado 播放依据：`HttpReadAloudService` 走 Media3 ExoPlayer 按内容嗅探；其自身静音占位为 24kHz mono PCM16 WAV 且默认百度 TTS 用 `contentType: audio/wav`。mili 响应为同格式 WAV；Legado 的 `HttpTTS.contentType` 需留空、`audio/wav` 或 `audio/.*`（已有 `audio/mpeg` 源需独立建 mili 源或改成可匹配两者）。
@@ -211,7 +214,7 @@ mili 作为**独立引擎**接入（不做 Edge fallback），Go 服务不引入
 - 默认模型目录（`ResolveModelsDir(explicit)`）：显式 `MILI_MODELS_DIR`/flag 优先，否则固定 `./models/mili`（相对进程 cwd，单一默认值，不再有 `/models/mili` 等系统目录 fallback）；下载命令默认也写入该目录。启动时 `VerifyModels` 校验存在性/大小/SHA256。
 - 原生库解析（`ResolveLibrary`）：显式 `MILI_LIB_PATH`/flag 优先（文件不存在报错）；否则用 `SystemLibraryAvailable` 真实探测系统加载器能否 `Dlopen("libmili_ffi.so")`（探测后立即 Dlclose），找不到返回 `ErrLibraryNotFound` 而非假可用；不枚举项目自定义系统路径。不再内嵌 `.so`、不写 `/tmp`/memfd：内存只增加系统加载器映射的外部 `.so` 代码页。系统加载的库指纹从 `/proc/self/maps` 解析实际路径后哈希（`parseMapsLibraryPath` 单测覆盖；读 maps/定位/哈希失败则启动报错，不回落常量缓存 namespace）。官方镜像把 `.so` 安装到 `/usr/local/lib/libmili_ffi.so` 并 `ldconfig`，`WORKDIR /app`、模型在 `/app/models/mili`，无需任何 `MILI_*` 环境变量自动启用。
 - 启用逻辑：库可用且模型通过校验 → 自动启用；两者都未显式配置但默认缺失 → mili 禁用并记录 info 提示下载命令；显式配置的路径缺失/校验失败、只显式配一侧且另一侧默认也不可用、或 `DEFAULT_VOICE=mili-*` 但引擎未启用 → 启动报错。
-- 缓存 key 包含 `namespace=mili:<sha256(库哈希 + 5 个模型文件 + 可选词典)>` 短指纹（系统加载器加载的库按 /proc/self/maps 实际路径哈希，显式路径按文件哈希）；Edge 无 namespace、旧 cache key 不变（有 golden 回归测试）。mili 共享磁盘缓存，模型/库升级自动失效旧 mili 缓存。WAV 缓存命中时用 `PrepareWAV` 复验，损坏缓存按 miss 重新合成（空/截断/坏 RIFF 不会直接返回）。
+- 缓存 key 包含 `namespace=mili:<sha256(库哈希 + 5 个模型文件 + 可选词典)>` 短指纹（系统加载器加载的库按 /proc/self/maps 实际路径哈希，显式路径按文件哈希）；Edge 无 namespace。缓存 key 的 `voice` 使用规范前缀值（`edge-...`/`mili-...`），本次统一前缀后无前缀旧 Edge 缓存不再命中（`golden` 回归测试已更新为 `396a84e5...`）；mili 共享磁盘缓存，模型/库升级自动失效旧 mili 缓存。WAV 缓存命中时用 `PrepareWAV` 复验，损坏缓存按 miss 重新合成（空/截断/坏 RIFF 不会直接返回）。
 
 ### 8.2 Rust 侧（`mili-ffi/`）
 
@@ -236,14 +239,14 @@ mili 作为**独立引擎**接入（不做 Edge fallback），Go 服务不引入
 - 参数/格式：`FormatWAV`，`Params.ContentType` 返回 `audio/wav`；`PrepareWAV` 严格校验 canonical 44 字节 RIFF/WAVE/fmt PCM mono 24k 16bit/data 长度（拒绝额外块/截断）；`prepareChunkForFormat` 统一 MP3/WAV/WebM；`runBuffered` WAV 逐 chunk 校验后收集 PCM，最终写单一 WAV 头；`SynthesizeStream` 对 WAV 委托 `Synthesize`（缓存命中返回 `Cached`，未命中整段写一次），`streamingAttempt` 非流式回退对 WAV 防御报错；`stream=1` 的 mili 请求在 HTTP 层始终走 `Synthesize + writeFullAudio`。
 - `Streamer` 接口改为纯文本：三处 `EscapeSSML` 移除（`synthOne`/`runStream`/`streamChunksPipelined` chunk0），`EdgeStreamer.run` 内统一转义并保留 `EdgeStreamer` 转义单测。
 - `Synthesizer.Config` 新增 `MaxAttempts`（≤0 默认 8；`runChunkAttempts` 使用）与 `CacheNamespace`（非空才加入 cache key）；mili 配置 `MaxConcurrency=MILI_MAX_CONCURRENCY`、`ChunkConcurrency=1`、`MaxTextRunes=min(MILI_MAX_TEXT_RUNES,MAX_TEXT_RUNES)`、`ChunkTimeout=MILI_TIMEOUT`、`RetryBudget=QUEUE_TIMEOUT+MILI_TIMEOUT+5s`（避免排队后首次 attempt 被预算截断）、`MaxAttempts=MILI_MAX_ATTEMPTS`（默认 1）、`CacheNamespace=mili:<fingerprint>`；Edge 配置不变。
-- `MiliStreamer` 实现纯 `Streamer`（不实现 `StreamingStreamer`）：直调时也校验 `FormatWAV`、零值 volume/pitch 与可解析 rate，否则 400；去 `mili-` 前缀、`speed=1+rate%/100`、plain text、seed=0；错误映射：ctx DeadlineExceeded→`KindTimeout`、Canceled→`KindCanceled` 优先于 Rust 错误码；`CodeInvalid`→`KindBadRequest`，`CodeCancelled`→`KindCanceled`，`CodeTimeout`→`KindTimeout`，其余→`KindUpstream`。
+- `MiliStreamer` 实现纯 `Streamer`（不实现 `StreamingStreamer`）：直调时也校验 `FormatWAV`、零值 volume/pitch 与可解析 rate，否则 400；使用 `Params.BaseVoice`（已由 `voiceid.Parse` 去前缀）、`speed=1+rate%/100`、plain text、seed=0；错误映射：ctx DeadlineExceeded→`KindTimeout`、Canceled→`KindCanceled` 优先于 Rust 错误码；`CodeInvalid`→`KindBadRequest`，`CodeCancelled`→`KindCanceled`，`CodeTimeout`→`KindTimeout`，其余→`KindUpstream`。
 - HTTP：`Config` 保留 `Synthesizer`（Edge），新增可选 `MiliSynthesizer`、`MiliVoices`、`MiliMaxTextRunes`；`mili-*` 未启用返回 400 明确提示，未知后缀 400；mili 文本超过有效上限 413；`/healthz` 新增 `mili` 对象；`/voices` 通过 `voices.NewWithStatic(fetch, ttl, static)` 合并静态音色：Edge fetch 失败且无旧表时仅返回静态表并进入 `staticOnly`，`Check` 对静态命中 known=true、未命中 known=false 放行 Edge，按 `min(ttl, 30s)` 后台重试 Edge，避免 24h 误杀 Edge 请求；Edge fetch 成功时静态音色去重合并，Edge 优先。
-- `main.go`：新增子命令 `download-mili-models [--models-dir/-d DIR]`（目录 flag > `MILI_MODELS_DIR` > `./models/mili`，`signal.NotifyContext` 支持中断，打印进度与校验结果）与 `preset`（生成 legado 可导入最小 HttpTTS JSON，见 §2）；严格解析 `MILI_*`（`MILI_ENABLED` 支持 auto/on/off；非法整数/时长在对应 flag 未显式覆盖时报错，flag 优先）；决策逻辑抽为 `resolveMiliRuntime` 纯函数并做表驱动测试：`off` 强制禁用；`auto` 默认依赖缺失（库或模型）禁用并在日志输出 `lib_err`/`models_err` 原因，显式路径错误/模型校验失败报错；`on` 缺任何依赖报错；`DEFAULT_VOICE` 为 mili 但未启用报错，启用后按 `eng.Voices()` 校验存在；`Engine` 指纹由库哈希+模型/词典文件哈希组成；关闭时 `srv.Shutdown` 后 `Engine.Close`（best effort，超时跳过 destroy/`Dlclose`、`sync.Once` 不重试，进程退出由 OS 回收；`httpapi` 通过 `MiliHealthy` 使用引擎真实 `Healthy()` 填 `mili.ready`）。
+- `main.go`：新增子命令 `download-mili-models [--models-dir/-d DIR]`（目录 flag > `MILI_MODELS_DIR` > `./models/mili`，`signal.NotifyContext` 支持中断，打印进度与校验结果）与 `preset`（生成 legado 可导入最小 HttpTTS JSON，见 §2）；严格解析 `MILI_*`（`MILI_ENABLED` 支持 auto/on/off；非法整数/时长在对应 flag 未显式覆盖时报错，flag 优先）；决策逻辑抽为 `resolveMiliRuntime` 纯函数并做表驱动测试：`off` 强制禁用；`auto` 默认依赖缺失（库或模型）禁用并在日志输出 `lib_err`/`models_err` 原因，显式路径错误/模型校验失败报错；`on` 缺任何依赖报错；`DEFAULT_VOICE` 启动时校验 `edge-`/`mili-` 前缀并归一化，为 mili 但未启用报错，启用后按 `eng.Voices()` 校验 base 存在；`Engine` 指纹由库哈希+模型/词典文件哈希组成；关闭时 `srv.Shutdown` 后 `Engine.Close`（best effort，超时跳过 destroy/`Dlclose`、`sync.Once` 不重试，进程退出由 OS 回收；`httpapi` 通过 `MiliHealthy` 使用引擎真实 `Healthy()` 填 `mili.ready`）。
 
 ### 8.4 构建、部署、测试与限制
 
 - Rust 构建：`mili-ffi/` crate 固定 rev/Cargo.lock/rust-toolchain 1.101.0；Docker 用 `--platform=$BUILDPLATFORM rust:1.101.0-bookworm`，amd64 用本机 gcc，arm64 安装 `gcc-aarch64-linux-gnu` 并设 cargo linker/CC 交叉编译 `aarch64-unknown-linux-gnu`；模型 stage 用 `scripts/fetch-mili-models.sh` 下载校验并拷贝 LICENSE/NOTICE。
 - 运行镜像：因 purego 在 Linux `!cgo` 下链接 `libdl.so.2`，**全量切换为 glibc 的 `debian:bookworm-slim`**（与 Rust builder 同 bookworm 避免 GLIBC 不匹配），安装 `ca-certificates`、`libgcc-s1`，创建 uid/gid 65532 用户与 `/cache`；最终镜像复制 Go 二进制、`/usr/local/lib/libmili_ffi.so` 并执行 `ldconfig`，复制模型到 `/app/models/mili`（`WORKDIR /app`，默认 `./models/mili` 命中），**默认不设任何 MILI env**，通过系统动态加载器自动找到库并启用 mili。不能用 distroless/static 或 Alpine/musl runtime。
 - CI：test job 跑 `cargo build/test --locked --release`（无模型单测）、下载校验模型后带 `MILI_TEST_MODELS_DIR` 跑 Rust 模型 smoke（suqing + 并发 suqing/linxi）、`go vet/test -race/build`（`internal/mili` fake C 包含真实 `mili_ffi.h`，校验参数顺序/分配长度释放/缺符号 recover/取消/Close；download/verify/resolve/parseMaps/决策真值表单测）、`CGO_ENABLED=0 go test ./internal/mili`（purego 无 cgo 路径）、真实 `.so`+模型的 Go `RealEngineSmoke`（三音色）、`download-mili-models` 命令 smoke；docker job 用 buildx 分别构建 amd64/arm64 并**在两个架构上做真实容器 smoke**（不设置 `MILI_LIB_PATH`/`MILI_MODELS_DIR`，验证 `/usr/local/lib/libmili_ffi.so` + `/app/models/mili` 默认目录自动启用；`/healthz` mili enabled/ready，三个 `mili-*` 音色 `stream=1` 均返回 200 audio/wav + 精确 Content-Length + RIFF；另做 amd64 负路径容器 smoke：`-w /tmp` 缺模型、`MILI_ENABLED=off` 都应 `mili.enabled=false` 且服务正常；arm64 走 QEMU）；release workflow 同样配置 QEMU 以执行目标架构 runtime stage。GHCR 多架构构建保持不变。
-- 测试覆盖：参数矩阵、PrepareWAV 字段级、多段 WAV 合并/缓存/flight、`SynthesizeStream` WAV 委托、`MiliStreamer` 映射/取消/超时、Edge Streamer 转义、缓存 key golden+namespace、voices 静态回退/30s 重试/Check、HTTP mili 路由/content-type/content-length/健康检查校验；Rust 无模型 ABI/voices/effective speed/空 WAV/取消测试，带模型 smoke 覆盖 suqing 合成 + 并发 suqing/linxi；Go `RealEngineSmoke` 覆盖三音色；容器 smoke 覆盖 amd64/arm64 三音色；main MILI 严格解析/默认音色校验；legado 真机按段播放/拖动/`.mp3` 缓存嗅探验证项（需人工在目标 legado 版本确认）。
+- 测试覆盖：voiceid 前缀解析（无前缀/大小写/非法 base 拒绝）、参数矩阵、PrepareWAV 字段级、多段 WAV 合并/缓存/flight、`SynthesizeStream` WAV 委托、`MiliStreamer` 映射/取消/超时、Edge Streamer 转义、缓存 key golden+namespace、voices 静态回退/30s 重试/Check、HTTP mili 路由/content-type/content-length/健康检查校验；Rust 无模型 ABI/voices/effective speed/空 WAV/取消测试，带模型 smoke 覆盖 suqing 合成 + 并发 suqing/linxi；Go `RealEngineSmoke` 覆盖三音色；容器 smoke 覆盖 amd64/arm64 三音色；main MILI 严格解析/默认音色校验；legado 真机按段播放/拖动/`.mp3` 缓存嗅探验证项（需人工在目标 legado 版本确认）。
 - 非目标/限制：mili 无 MP3/Opus/WebM/流式 WAV；WAV 体积约 MP3 8 倍（24kHz PCM16 48KB/s），默认 mili 文本上限 2000 rune 控制单段内存/缓存；`mili.ready` 表示引擎已加载且未关闭（非主动合成探活）；Rust panic/segfault 仍可能影响进程（FFI catch_unwind 捕获 Rust panic；原生库 segfault 无法捕获）；原生库依赖系统动态加载器搜索路径（Docker 镜像已安装到 `/usr/local/lib` 并 `ldconfig`；源码部署需安装到系统库路径、设 `LD_LIBRARY_PATH` 或 `MILI_LIB_PATH`）；Go 1.28 `simd` 后端为后续独立迭代，不在此 PR；Dockerfile 的多架构 Rust 交叉编译要求构建平台为 amd64（或原生 arm64 构建 arm64），非 amd64 构建平台交叉编译 amd64 会明确失败。
