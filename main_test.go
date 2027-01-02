@@ -54,6 +54,9 @@ func TestParseConfigDefaults(t *testing.T) {
 	if cfg.RetryBudget != 45*time.Second {
 		t.Fatalf("default retry-budget=%v, want 45s", cfg.RetryBudget)
 	}
+	if cfg.DefaultVoice != "edge-zh-CN-XiaoxiaoNeural" {
+		t.Fatalf("default voice=%q, want edge-zh-CN-XiaoxiaoNeural", cfg.DefaultVoice)
+	}
 	if cfg.MiliLibPath != "" || cfg.MiliModelsDir != "" {
 		t.Fatalf("mili should be unconfigured by default: %+v", cfg)
 	}
@@ -88,6 +91,9 @@ func TestParseConfigMiliStrictEnvAndValidation(t *testing.T) {
 		{"--mili-max-attempts=9"},
 		{"--mili-max-text-runes=0"},
 		{"--default-voice=MILI-suqing", "--mili-lib-path=/x", "--mili-models-dir=/m"},
+		{"--default-voice=zh-CN-XiaoyiNeural"},
+		{"--default-voice=EDGE-zh-CN-XiaoyiNeural"},
+		{"--default-voice=mili-"},
 	}
 	for _, args := range badArgs {
 		if _, err := parseWithArgs(t, args...); err == nil {
@@ -109,6 +115,24 @@ func TestParseConfigMiliStrictEnvAndValidation(t *testing.T) {
 	}
 	if cfg.MiliThreads != 4 || cfg.MiliMaxConcurrency != 2 || cfg.MiliTimeout != 90*time.Second || cfg.MiliMaxAttempts != 3 || cfg.MiliMaxTextRunes != 3000 {
 		t.Fatalf("mili flags unexpected: %+v", cfg)
+	}
+}
+
+func TestParseConfigDefaultVoicePrefix(t *testing.T) {
+	cfg, err := parseWithArgs(t, "--default-voice", "edge-zh-CN-XiaoyiNeural")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DefaultVoice != "edge-zh-CN-XiaoyiNeural" {
+		t.Fatalf("default voice=%q", cfg.DefaultVoice)
+	}
+	if _, err := parseWithArgs(t, "--default-voice", "mili-linxi"); err != nil {
+		t.Fatalf("canonical mili default voice should parse: %v", err)
+	}
+	for _, bad := range []string{"zh-CN-XiaoyiNeural", "EDGE-zh-CN-XiaoyiNeural", "MILI-linxi", "mili-", "edge-"} {
+		if _, err := parseWithArgs(t, "--default-voice", bad); err == nil {
+			t.Fatalf("default-voice %q should fail", bad)
+		}
 	}
 }
 
@@ -208,17 +232,17 @@ func TestResolveMiliRuntimeTruthTable(t *testing.T) {
 		wantEnable bool
 		wantErr    bool
 	}{
-		{"auto defaults missing both", config{MiliMode: "auto", DefaultVoice: "edge"}, libMissing, modelsMissing, false, false},
-		{"auto systems lib missing models ok", config{MiliMode: "auto", DefaultVoice: "edge"}, libMissing, nil, false, false},
-		{"auto lib ok models missing", config{MiliMode: "auto", DefaultVoice: "edge"}, nil, modelsMissing, false, false},
-		{"auto both ok", config{MiliMode: "auto", DefaultVoice: "edge"}, nil, nil, true, false},
-		{"auto explicit lib invalid", config{MiliMode: "auto", DefaultVoice: "edge", MiliLibPath: "/bad.so"}, errors.New("missing explicit"), nil, false, true},
-		{"auto explicit models invalid", config{MiliMode: "auto", DefaultVoice: "edge", MiliModelsDir: "/bad"}, libMissing, modelsMissing, false, true},
-		{"auto explicit models no lib", config{MiliMode: "auto", DefaultVoice: "edge", MiliModelsDir: "/models"}, libMissing, nil, false, true},
-		{"auto explicit lib models missing", config{MiliMode: "auto", DefaultVoice: "edge", MiliLibPath: "/lib.so"}, nil, modelsMissing, false, true},
-		{"on missing dependencies", config{MiliMode: "on", DefaultVoice: "edge"}, libMissing, nil, false, true},
-		{"on both ok", config{MiliMode: "on", DefaultVoice: "edge"}, nil, nil, true, false},
-		{"off both ok", config{MiliMode: "off", DefaultVoice: "edge"}, nil, nil, false, false},
+		{"auto defaults missing both", config{MiliMode: "auto", DefaultVoice: "edge-test"}, libMissing, modelsMissing, false, false},
+		{"auto systems lib missing models ok", config{MiliMode: "auto", DefaultVoice: "edge-test"}, libMissing, nil, false, false},
+		{"auto lib ok models missing", config{MiliMode: "auto", DefaultVoice: "edge-test"}, nil, modelsMissing, false, false},
+		{"auto both ok", config{MiliMode: "auto", DefaultVoice: "edge-test"}, nil, nil, true, false},
+		{"auto explicit lib invalid", config{MiliMode: "auto", DefaultVoice: "edge-test", MiliLibPath: "/bad.so"}, errors.New("missing explicit"), nil, false, true},
+		{"auto explicit models invalid", config{MiliMode: "auto", DefaultVoice: "edge-test", MiliModelsDir: "/bad"}, libMissing, modelsMissing, false, true},
+		{"auto explicit models no lib", config{MiliMode: "auto", DefaultVoice: "edge-test", MiliModelsDir: "/models"}, libMissing, nil, false, true},
+		{"auto explicit lib models missing", config{MiliMode: "auto", DefaultVoice: "edge-test", MiliLibPath: "/lib.so"}, nil, modelsMissing, false, true},
+		{"on missing dependencies", config{MiliMode: "on", DefaultVoice: "edge-test"}, libMissing, nil, false, true},
+		{"on both ok", config{MiliMode: "on", DefaultVoice: "edge-test"}, nil, nil, true, false},
+		{"off both ok", config{MiliMode: "off", DefaultVoice: "edge-test"}, nil, nil, false, false},
 		{"off mili default voice", config{MiliMode: "off", DefaultVoice: "mili-suqing"}, nil, nil, false, true},
 		{"auto mili default voice disabled", config{MiliMode: "auto", DefaultVoice: "mili-suqing"}, libMissing, nil, false, true},
 		{"auto mili default voice enabled", config{MiliMode: "auto", DefaultVoice: "mili-suqing"}, nil, nil, true, false},

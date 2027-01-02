@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/everyx/legado-tts/internal/voiceid"
 	edge_tts "github.com/wujunwei928/edge-tts-go/edge_tts"
 )
 
@@ -140,7 +141,7 @@ func (s *EdgeStreamer) Prewarm(ctx context.Context) error {
 
 func turnOptions(p Params) []edge_tts.CommunicateOption {
 	return []edge_tts.CommunicateOption{
-		edge_tts.SetVoice(p.Voice),
+		edge_tts.SetVoice(p.BaseVoice),
 		edge_tts.SetRate(p.Rate),
 		edge_tts.SetVolume(p.Volume),
 		edge_tts.SetPitch(p.Pitch),
@@ -160,6 +161,12 @@ func (c *countWriter) Write(b []byte) (int, error) {
 }
 
 func (s *EdgeStreamer) run(ctx context.Context, text string, p Params, dst io.Writer) error {
+	if err := validateParamsVoice(p); err != nil {
+		return err
+	}
+	if p.Engine != voiceid.EngineEdge {
+		return &Error{Kind: KindBadRequest, Msg: "Edge 音色必须以 edge- 开头"}
+	}
 	ssml := EscapeSSML(text)
 	cw := &countWriter{w: dst}
 	for attempt := 0; attempt < 2; attempt++ {

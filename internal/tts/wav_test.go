@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/everyx/legado-tts/internal/mili"
+	"github.com/everyx/legado-tts/internal/voiceid"
 )
 
 func canonicalWAV(t *testing.T, samples []int16) []byte {
@@ -27,7 +28,7 @@ func canonicalWAV(t *testing.T, samples []int16) []byte {
 }
 
 func TestNormalizeParamsMiliMatrix(t *testing.T) {
-	miliDefault, err := NormalizeParams(RawParams{Voice: "mili-suqing"}, "zh-CN-XiaoxiaoNeural")
+	miliDefault, err := NormalizeParams(RawParams{Voice: "mili-suqing"}, "edge-zh-CN-XiaoxiaoNeural")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +77,7 @@ func TestNormalizeParamsMiliMatrix(t *testing.T) {
 	if _, err := NormalizeParams(RawParams{}, "MILI-linxi"); err == nil {
 		t.Fatal("uppercase default mili voice should be rejected")
 	}
-	if _, err := NormalizeParams(RawParams{Voice: "zh-CN-XiaoyiNeural", Format: "wav"}, "edge-voice"); err == nil {
+	if _, err := NormalizeParams(RawParams{Voice: "edge-zh-CN-XiaoyiNeural", Format: "wav"}, "edge-voice"); err == nil {
 		t.Fatal("edge wav should be rejected")
 	}
 }
@@ -160,7 +161,7 @@ func TestSynthesizeWAVMergesChunksAndStreamDelegates(t *testing.T) {
 		CacheNamespace: "mili:test",
 		Cache:          cache,
 	}, fake)
-	p := Params{Voice: "mili-suqing", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatWAV}
+	p := Params{Engine: voiceid.EngineMili, Voice: "mili-suqing", BaseVoice: "suqing", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatWAV}
 	ctx := context.Background()
 	res, err := s.Synthesize(ctx, "ab。cd。", p)
 	if err != nil {
@@ -236,12 +237,12 @@ func TestSynthesizeWAVMergesChunksAndStreamDelegates(t *testing.T) {
 }
 
 func TestCacheKeyGoldenAndNamespace(t *testing.T) {
-	edge := Params{Voice: "zh-CN-XiaoxiaoNeural", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatMP3}
-	const golden = "7f80a88565b5bb95359d28fb1fb9ed9128af7281c020867eee1deb56836a2491"
+	edge := Params{Engine: voiceid.EngineEdge, Voice: "edge-zh-CN-XiaoxiaoNeural", BaseVoice: "zh-CN-XiaoxiaoNeural", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatMP3}
+	const golden = "396a84e59173af84af534660e0031c22aa2d5b6f5ac4fb31b36645c120ad7d70"
 	if got := cacheKey(edge, 4096, 500, "你好"); got != golden {
 		t.Fatalf("edge cache key changed: %s", got)
 	}
-	const nsGolden = "4e46da4d8bc2847f9e94f81bd41d042caedcc44b4c57dd5cf8b7ff25be72d3c2"
+	const nsGolden = "a8916bc431eaa5cbeabe4321d990e9a9ce34d776b7ef637ddf2b7009cb4718d5"
 	if got := cacheKeyWithNamespace(edge, 4096, 500, "mili:abc", "你好"); got != nsGolden {
 		t.Fatalf("namespace cache key: %s", got)
 	}
@@ -285,7 +286,7 @@ func TestMiliStreamerRequestAndErrorMapping(t *testing.T) {
 	if _, ok := any(ms).(StreamingStreamer); ok {
 		t.Fatal("MiliStreamer must not implement StreamingStreamer")
 	}
-	p := Params{Voice: "mili-suqing", Rate: "+50%", Format: FormatWAV}
+	p := Params{Engine: voiceid.EngineMili, Voice: "mili-suqing", BaseVoice: "suqing", Rate: "+50%", Format: FormatWAV}
 	got, err := ms.Stream(context.Background(), "a & b", p)
 	if err != nil || !bytes.Equal(got, wav) {
 		t.Fatalf("stream=%v err=%v", got, err)
@@ -357,7 +358,7 @@ func TestWAVFlightSharesAndStreamCacheHit(t *testing.T) {
 		MaxConcurrency: 2, QueueTimeout: time.Second, ChunkTimeout: time.Second,
 		RetryBudget: 2 * time.Second, MaxAttempts: 1, Cache: cache,
 	}, fake)
-	p := Params{Voice: "mili-suqing", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatWAV}
+	p := Params{Engine: voiceid.EngineMili, Voice: "mili-suqing", BaseVoice: "suqing", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatWAV}
 	type result struct {
 		res Result
 		err error
@@ -421,7 +422,7 @@ func TestCorruptWAVCacheIsTreatedAsMiss(t *testing.T) {
 		RetryBudget: 2 * time.Second, MaxAttempts: 1, CacheNamespace: "mili:test", Cache: cache,
 	}
 	s := New(cfg, fake)
-	p := Params{Voice: "mili-suqing", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatWAV}
+	p := Params{Engine: voiceid.EngineMili, Voice: "mili-suqing", BaseVoice: "suqing", Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatWAV}
 	key := cacheKeyWithNamespace(p, cfg.ChunkBytes, cfg.ChunkMaxRunes, cfg.CacheNamespace, "你好。")
 	cache.data[key] = []byte("corrupt-wav")
 	res, err := s.Synthesize(context.Background(), "你好。", p)
@@ -440,10 +441,10 @@ func TestMiliStreamerRejectsDirectInvalidParams(t *testing.T) {
 	eng := &fakeMiliEngine{data: canonicalWAV(t, []int16{1})}
 	ms := NewMiliStreamer(eng)
 	cases := []Params{
-		{Voice: "mili-suqing", Rate: "+0%", Format: FormatMP3},
-		{Voice: "mili-suqing", Rate: "+0%", Format: FormatWAV, Volume: "+10%"},
-		{Voice: "mili-suqing", Rate: "+0%", Format: FormatWAV, Pitch: "+10Hz"},
-		{Voice: "mili-suqing", Rate: "bad", Format: FormatWAV},
+		{Engine: voiceid.EngineMili, Voice: "mili-suqing", BaseVoice: "suqing", Rate: "+0%", Format: FormatMP3},
+		{Engine: voiceid.EngineMili, Voice: "mili-suqing", BaseVoice: "suqing", Rate: "+0%", Format: FormatWAV, Volume: "+10%"},
+		{Engine: voiceid.EngineMili, Voice: "mili-suqing", BaseVoice: "suqing", Rate: "+0%", Format: FormatWAV, Pitch: "+10Hz"},
+		{Engine: voiceid.EngineMili, Voice: "mili-suqing", BaseVoice: "suqing", Rate: "bad", Format: FormatWAV},
 	}
 	for _, p := range cases {
 		_, err := ms.Stream(context.Background(), "x", p)

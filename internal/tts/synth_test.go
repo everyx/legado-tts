@@ -42,7 +42,7 @@ func (f *fakeStreamer) Texts() []string {
 
 func testConfig() Config {
 	return Config{
-		DefaultVoice:     "zh-CN-YunxiNeural",
+		DefaultVoice:     "edge-zh-CN-YunxiNeural",
 		MaxTextRunes:     1000,
 		ChunkMaxRunes:    20,
 		ChunkBytes:       200,
@@ -58,7 +58,7 @@ func testConfig() Config {
 
 func mustParams(t *testing.T) Params {
 	t.Helper()
-	p, err := NormalizeParams(RawParams{Speed: "15"}, "zh-CN-YunxiNeural")
+	p, err := NormalizeParams(RawParams{Speed: "15"}, "edge-zh-CN-YunxiNeural")
 	if err != nil {
 		t.Fatal(err)
 	}

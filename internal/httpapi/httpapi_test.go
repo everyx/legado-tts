@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/everyx/legado-tts/internal/tts"
+	"github.com/everyx/legado-tts/internal/voiceid"
 	"github.com/everyx/legado-tts/internal/voices"
 )
 
@@ -23,6 +24,7 @@ var testFrame = []byte{0xFF, 0xF3, 0x64, 0xC4, 0x11, 0x22, 0x33, 0x44}
 type recorderStreamer struct {
 	mu          sync.Mutex
 	texts       []string
+	params      []tts.Params
 	err         error
 	streamCalls int
 	streamFn    func(ctx context.Context, text string, p tts.Params, w io.Writer) error
@@ -32,6 +34,7 @@ type recorderStreamer struct {
 func (r *recorderStreamer) Stream(ctx context.Context, text string, p tts.Params) ([]byte, error) {
 	r.mu.Lock()
 	r.texts = append(r.texts, text)
+	r.params = append(r.params, p)
 	err := r.err
 	bufFn := r.streamBufFn
 	r.mu.Unlock()
@@ -47,6 +50,7 @@ func (r *recorderStreamer) Stream(ctx context.Context, text string, p tts.Params
 func (r *recorderStreamer) StreamTo(ctx context.Context, text string, p tts.Params, w io.Writer) error {
 	r.mu.Lock()
 	r.texts = append(r.texts, text)
+	r.params = append(r.params, p)
 	r.streamCalls++
 	fn := r.streamFn
 	err := r.err
@@ -73,6 +77,12 @@ func (r *recorderStreamer) StreamCalls() int {
 	return r.streamCalls
 }
 
+func (r *recorderStreamer) Params() []tts.Params {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]tts.Params(nil), r.params...)
+}
+
 type testEnv struct {
 	handler http.Handler
 	stream  *recorderStreamer
@@ -89,7 +99,7 @@ func newEnvWithLogger(t *testing.T, logger *slog.Logger, opts ...func(*tts.Confi
 	t.Helper()
 	stream := &recorderStreamer{}
 	cfg := tts.Config{
-		DefaultVoice:   "zh-CN-YunxiNeural",
+		DefaultVoice:   "edge-zh-CN-YunxiNeural",
 		MaxTextRunes:   100,
 		ChunkMaxRunes:  20,
 		ChunkBytes:     200,
@@ -105,8 +115,8 @@ func newEnvWithLogger(t *testing.T, logger *slog.Logger, opts ...func(*tts.Confi
 	synth := tts.New(cfg, stream)
 	voiceSvc := voices.New(func(ctx context.Context) ([]voices.Voice, error) {
 		return []voices.Voice{
-			{ShortName: "zh-CN-YunxiNeural", Locale: "zh-CN", Gender: "Male", FriendlyName: "Yunxi"},
-			{ShortName: "zh-CN-XiaoyiNeural", Locale: "zh-CN", Gender: "Female", FriendlyName: "Xiaoyi"},
+			{ShortName: "edge-zh-CN-YunxiNeural", Locale: "zh-CN", Gender: "Male", FriendlyName: "Yunxi"},
+			{ShortName: "edge-zh-CN-XiaoyiNeural", Locale: "zh-CN", Gender: "Female", FriendlyName: "Xiaoyi"},
 		}, nil
 	}, time.Hour)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -122,6 +132,23 @@ func newEnvWithLogger(t *testing.T, logger *slog.Logger, opts ...func(*tts.Confi
 		Logger:       logger,
 	})
 	return &testEnv{handler: h, stream: stream, synth: synth}
+}
+
+func TestEdgePrefixedVoiceStripsBaseForUpstream(t *testing.T) {
+	env := newEnv(t)
+	resp := doReq(t, env.handler, http.MethodGet, "/tts?text=hi&voice=edge-zh-CN-XiaoyiNeural", "", nil, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	ps := env.stream.Params()
+	if len(ps) != 1 {
+		t.Fatalf("stream params=%+v", ps)
+	}
+	p := ps[0]
+	if p.Engine != voiceid.EngineEdge || p.Voice != "edge-zh-CN-XiaoyiNeural" || p.BaseVoice != "zh-CN-XiaoyiNeural" {
+		t.Fatalf("params=%+v", p)
+	}
 }
 
 func doReq(t *testing.T, h http.Handler, method, target, contentType string, body []byte, headers map[string]string) *http.Response {
@@ -191,8 +218,10 @@ func TestTTSErrorContractPlainText(t *testing.T) {
 	}{
 		{"missing text", "/tts", 400, "text 不能为空"},
 		{"bad rate", "/tts?text=hi&rate=fast", 400, "rate 不合法"},
-		{"unknown voice", "/tts?text=hi&voice=zh-CN-GhostNeural", 400, "不存在"},
+		{"unknown voice", "/tts?text=hi&voice=edge-zh-CN-GhostNeural", 400, "不存在"},
 		{"invalid voice chars", "/tts?text=hi&voice=zh%27%3E", 400, "voice 不合法"},
+		{"unprefixed voice", "/tts?text=hi&voice=zh-CN-XiaoyiNeural", 400, "voice 不合法"},
+		{"uppercase prefix", "/tts?text=hi&voice=EDGE-zh-CN-XiaoyiNeural", 400, "前缀"},
 		{"bare percent", "/tts?text=hi&rate=10%25%25", 400, ""},
 		{"speed zero", "/tts?text=hi&speed=0", 400, "speed 超出范围"},
 		{"edge rejects wav", "/tts?text=hi&format=wav", 400, "format=wav 仅 mili"},
@@ -260,7 +289,7 @@ func TestTTSPostJSONAndNumberSpeed(t *testing.T) {
 
 func TestTTSPostForm(t *testing.T) {
 	env := newEnv(t)
-	body := []byte("text=" + "%E4%BD%A0%E5%A5%BD" + "&speed=15&voice=zh-CN-XiaoyiNeural")
+	body := []byte("text=" + "%E4%BD%A0%E5%A5%BD" + "&speed=15&voice=edge-zh-CN-XiaoyiNeural")
 	resp := doReq(t, env.handler, http.MethodPost, "/tts", "application/x-www-form-urlencoded", body, nil)
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -272,7 +301,7 @@ func TestTTSPostForm(t *testing.T) {
 func TestTTSAuth(t *testing.T) {
 	env := newEnv(t)
 	h := New(Config{
-		DefaultVoice: "zh-CN-YunxiNeural",
+		DefaultVoice: "edge-zh-CN-YunxiNeural",
 		MaxTextRunes: 100,
 		AuthToken:    "s3cret",
 		Synthesizer:  env.synth,
@@ -326,14 +355,14 @@ func TestTTSCacheHeaderHIT(t *testing.T) {
 func TestTTSVoiceFallbackWhenListUnavailable(t *testing.T) {
 	stream := &recorderStreamer{}
 	synth := tts.New(tts.Config{
-		DefaultVoice: "zh-CN-YunxiNeural", MaxTextRunes: 100, ChunkMaxRunes: 20, ChunkBytes: 200,
+		DefaultVoice: "edge-zh-CN-YunxiNeural", MaxTextRunes: 100, ChunkMaxRunes: 20, ChunkBytes: 200,
 		MaxConcurrency: 1, QueueTimeout: time.Second, ChunkTimeout: time.Second,
 	}, stream)
 	voiceSvc := voices.New(func(ctx context.Context) ([]voices.Voice, error) {
 		return nil, errors.New("voices down")
 	}, time.Hour)
 	h := New(Config{
-		DefaultVoice: "zh-CN-YunxiNeural", MaxTextRunes: 100,
+		DefaultVoice: "edge-zh-CN-YunxiNeural", MaxTextRunes: 100,
 		Synthesizer: synth, Voices: voiceSvc,
 	})
 	resp := doReq(t, h, http.MethodGet, "/tts?text=hi", "", nil, nil)
@@ -360,7 +389,7 @@ func TestVoicesEndpoint(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].ShortName != "zh-CN-XiaoyiNeural" {
+	if len(got) != 1 || got[0].ShortName != "edge-zh-CN-XiaoyiNeural" {
 		t.Fatalf("unexpected voices %+v", got)
 	}
 }
@@ -368,7 +397,7 @@ func TestVoicesEndpoint(t *testing.T) {
 func TestVoicesEndpointRestrictedByAuth(t *testing.T) {
 	env := newEnv(t)
 	h := New(Config{
-		DefaultVoice: "zh-CN-YunxiNeural", MaxTextRunes: 100, AuthToken: "t",
+		DefaultVoice: "edge-zh-CN-YunxiNeural", MaxTextRunes: 100, AuthToken: "t",
 		Synthesizer: env.synth,
 		Voices:      voices.New(func(ctx context.Context) ([]voices.Voice, error) { return []voices.Voice{{ShortName: "x"}}, nil }, time.Hour),
 	})

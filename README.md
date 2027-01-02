@@ -63,6 +63,8 @@ go build -o legado-tts .
 
 「我的 → 朗读引擎」中可以手动新建 HttpTTS 引擎，也可以直接用 `preset` 命令生成可导入的预设。
 
+> **voice 统一前缀（破坏性变更）**：所有 `voice` 必须写成 `edge-<Edge音色ID>` 或 `mili-<mili音色名>`，不再接受无前缀的 Edge 音色；`DEFAULT_VOICE`、`/voices` 与 `preset` 默认音色同步使用前缀形式。旧 Legado 引擎配置需要给 Edge 音色补上 `edge-`。
+
 ### 方式一：生成并导入预设（推荐）
 
 `legado-tts preset` 生成单个 HttpTTS JSON 预设：在 legado 中长按引擎（当前上游版本点击选中也会）会弹出表单，包含 `音色` 下拉框和 `Token` 输入框：
@@ -75,7 +77,7 @@ go build -o legado-tts .
 # token 建议走环境变量，避免留在 shell 历史
 AUTH_TOKEN=... legado-tts preset \
   --base-url https://tts.example.com \
-  --voices zh-CN-XiaoxiaoNeural,zh-CN-YunxiNeural,mili-suqing,mili-linxi,mili-luchuan \
+  --voices edge-zh-CN-XiaoxiaoNeural,edge-zh-CN-YunxiNeural,mili-suqing,mili-linxi,mili-luchuan \
   --voice mili-suqing \
   -o legado-preset.json
 ```
@@ -83,14 +85,14 @@ AUTH_TOKEN=... legado-tts preset \
 | 参数 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
 | `--base-url` | 否 | `http://localhost:8080` | 服务根地址；只接受 http/https，末尾 `/` 和 `/tts` 会归一化，不能带查询/片段/逗号/用户名密码 |
-| `--voices` | 否 | `zh-CN-XiaoxiaoNeural,zh-CN-YunxiNeural,mili-suqing,mili-linxi,mili-luchuan` | 长按弹窗中 `音色` 下拉的选项（逗号分隔，校验 `^[A-Za-z0-9-]{2,64}$`，自动去重） |
+| `--voices` | 否 | `edge-zh-CN-XiaoxiaoNeural,edge-zh-CN-YunxiNeural,mili-suqing,mili-linxi,mili-luchuan` | 长按弹窗中 `音色` 下拉的选项（逗号分隔；每项必须带 `edge-`/`mili-` 前缀，基础音色名符合 `^[A-Za-z0-9-]{2,64}$`，自动去重） |
 | `--voice` | 否 | `--voices` 第一项 | 默认选中的音色；不在 `--voices` 中会自动补入首位 |
 | `--token` | 否 | 环境变量 `AUTH_TOKEN`（没有则为空） | 写入 `Token` 密码框默认值；为空时不预填，可在 legado 弹窗里填写。显式 `--token=` 可覆盖环境变量强制清空 |
 | `-o`, `--output` | 否 | 标准输出 | 原子写入文件（同目录临时文件+rename），拒绝符号链接/目录；类 Unix 权限 `0600`，Windows 只支持只读位 |
 
 - `--base-url` 填 legado 实际访问的地址：公网通常用 HTTPS 反代域名（如 `https://tts.example.com`），本机调试用 `http://127.0.0.1:8080`；不要在容器内填 `localhost` 后拿到外部设备导入。
 - 生成的 JSON 只包含必要字段：`name`（`legado-tts（长按设置）`）、`url`、`header`、`loginUi`（`音色` select 与 `Token` password）、`loginUrl`。不写 `id`、`contentType`、`concurrentRate`、`pauseDuration` 等选填字段；legado 的 `contentType` 为空时不做正则校验，Media3 按内容嗅探 MP3/WAV。
-- `音色` 选项使用完整音色 ID：`mili-*` 自动走 mili 引擎，其余走 Edge；预设不单独拆分 engine/voice 变量，避免出现 engine 与 voice 不一致的组合。
+- `音色` 选项使用完整规范音色 ID：`edge-*` 走 Edge，`mili-*` 走 mili；预设不单独拆分 engine/voice 变量，避免出现 engine 与 voice 不一致的组合。
 - 导入入口：「我的 → 朗读引擎 → 右上角菜单 → 本地导入/在线导入」；编辑页右上角「粘贴源」也接受单个 JSON 对象。
 - 切换音色后请点弹窗右上角确定保存；若使用 legado 的「清除登录信息」，清除后重新选择音色并确定一次。
 - 预设不带 `id`，重新导入会新增同名引擎而不是覆盖旧引擎；建议先在 legado 中删除旧引擎再导入。
@@ -122,7 +124,7 @@ http://HOST:8080/tts,{"method":"POST","body":{"text":{{JSON.stringify(speakText)
 
 常用附加参数：
 
-- `voice`：固定音色，例如 `&voice=zh-CN-YunxiNeural` 或 `voice=mili-suqing`；不写时使用服务端 `DEFAULT_VOICE`（默认 `zh-CN-XiaoxiaoNeural`）。`mili-*` 走 mili，其余走 Edge。
+- `voice`：固定音色，必须带引擎前缀：`edge-<Edge音色ID>`（如 `edge-zh-CN-YunxiNeural`）或 `mili-<mili音色名>`（如 `mili-suqing`）。不写时使用 `DEFAULT_VOICE`（默认 `edge-zh-CN-XiaoxiaoNeural`）。无前缀或前缀大小写不对会返回 400；`/voices` 返回的 `shortName` 均为前缀形式。
 - `contentType`：留空或 `audio/.*`；留空时 legado 不校验响应头。若手动填写，Edge 用 `audio/mpeg`，mili 用 `audio/wav`，同时支持两者用 `audio/(mpeg|wav)`。
 - `header`：服务端设置 `AUTH_TOKEN` 时填 JSON 对象：`{"Authorization":"Bearer <TOKEN>"}`。
 - 其他参数：`rate`（如 `+10%`）、`volume`（如 `+0%`）、`pitch`（如 `+0Hz`）、`format`（Edge：`mp3`/`mp3-hq`/`webm`；mili：`wav`）。URL 里百分号要写成 `%25`，例如 `volume=+0%25`。
@@ -193,7 +195,7 @@ mili-tts 是本地推理引擎，作为 Edge 之外的独立引擎接入同一 `
 | 接口 | 说明 |
 |---|---|
 | `GET/POST /tts` | 合成音频；支持 JSON 或表单 POST；参数见下表 |
-| `GET /voices` | 音色列表 JSON；支持 `locale=zh-CN`、`q=` 过滤；启用 mili 时包含 `mili-*` 静态音色 |
+| `GET /voices` | 音色列表 JSON；`shortName` 均为 `edge-*`/`mili-*` 前缀形式；支持 `locale=zh-CN`、`q=` 过滤；启用 mili 时包含 `mili-*` 静态音色 |
 | `GET /healthz` | 健康检查 JSON；返回 `voicesCached`、`inflight`、`queued`、`flights`、`waiters`，`mili` 对象包含 `enabled/ready/inflight/queued/flights/waiters` |
 
 `/tts` 参数：
@@ -201,7 +203,7 @@ mili-tts 是本地推理引擎，作为 Edge 之外的独立引擎接入同一 `
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `text` | 必填 | 去首尾空白后不能为空；超 `MAX_TEXT_RUNES`（默认 8000）返回 413；请求体上限 128KiB |
-| `voice` | `DEFAULT_VOICE` | `mili-*` 走 mili 引擎，其余走 Edge；音色需符合 `^[A-Za-z0-9-]{2,64}$`；音色表可用时校验存在性 |
+| `voice` | `DEFAULT_VOICE`（默认 `edge-zh-CN-XiaoxiaoNeural`） | 必须带引擎前缀：`edge-<Edge音色ID>` 走 Edge，`mili-<mili音色名>` 走 mili；基础音色名需符合 `^[A-Za-z0-9-]{2,64}$`；无前缀或前缀大小写不对返回 400；音色表可用时校验存在性 |
 | `rate` | `+0%` | 如 `+10%`、`-20%`，服务端归一化并夹到 `[-50%, +100%]`；与 `speed` 互斥 |
 | `speed` | 无 | legado `speakSpeed`，10 = 1.0x，映射 `rate=(speed-10)*10%` |
 | `volume` | `+0%` | Edge 音量；mili 仅接受 0 |
@@ -222,7 +224,7 @@ mili-tts 是本地推理引擎，作为 Edge 之外的独立引擎接入同一 `
 | 环境变量 / flag | 默认值 | 说明 |
 |---|---|---|
 | `LISTEN_ADDR` / `--listen-addr` | `:8080` | 监听地址 |
-| `DEFAULT_VOICE` / `--default-voice` | `zh-CN-XiaoxiaoNeural` | 请求未带 `voice` 时的默认音色 |
+| `DEFAULT_VOICE` / `--default-voice` | `edge-zh-CN-XiaoxiaoNeural` | 请求未带 `voice` 时的默认音色 |
 | `AUTH_TOKEN` / `--auth-token` | 空 | 设置后 `/tts` 要求 `Authorization: Bearer <token>` |
 | `PROXY` / `--proxy` | 空 | 访问 Edge 接口的代理 URL |
 | `MAX_TEXT_RUNES` / `--max-text-runes` | `8000` | 单次请求文本上限（rune） |

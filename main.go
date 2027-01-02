@@ -18,6 +18,7 @@ import (
 	"github.com/everyx/legado-tts/internal/httpapi"
 	"github.com/everyx/legado-tts/internal/mili"
 	"github.com/everyx/legado-tts/internal/tts"
+	"github.com/everyx/legado-tts/internal/voiceid"
 	"github.com/everyx/legado-tts/internal/voices"
 )
 
@@ -82,7 +83,7 @@ func envDur(key string, def time.Duration) time.Duration {
 func parseConfig() (config, error) {
 	var cfg config
 	flag.StringVar(&cfg.ListenAddr, "listen-addr", envStr("LISTEN_ADDR", ":8080"), "监听地址")
-	flag.StringVar(&cfg.DefaultVoice, "default-voice", envStr("DEFAULT_VOICE", "zh-CN-XiaoxiaoNeural"), "请求未带 voice 时的默认音色")
+	flag.StringVar(&cfg.DefaultVoice, "default-voice", envStr("DEFAULT_VOICE", voiceid.Edge("zh-CN-XiaoxiaoNeural")), "请求未带 voice 时的默认音色（需带 edge-/mili- 前缀）")
 	flag.StringVar(&cfg.Proxy, "proxy", envStr("PROXY", ""), "访问 Edge 接口的代理 URL")
 	flag.IntVar(&cfg.MaxTextRunes, "max-text-runes", envInt("MAX_TEXT_RUNES", 8000), "单次请求文本上限（rune）")
 	flag.IntVar(&cfg.ChunkBytes, "chunk-bytes", envInt("CHUNK_BYTES", 4096), "每段转义后字节上限")
@@ -198,10 +199,11 @@ func parseConfig() (config, error) {
 	default:
 		return cfg, fmt.Errorf("mili-enabled 不支持 %q，可选 auto、on、off", cfg.MiliMode)
 	}
-	if strings.HasPrefix(strings.ToLower(cfg.DefaultVoice), mili.VoicePrefix) &&
-		!strings.HasPrefix(cfg.DefaultVoice, mili.VoicePrefix) {
-		return cfg, errors.New("DEFAULT_VOICE 的 mili 前缀必须为小写 mili-")
+	defaultID, err := voiceid.Parse(cfg.DefaultVoice)
+	if err != nil {
+		return cfg, fmt.Errorf("DEFAULT_VOICE 不合法：%w", err)
 	}
+	cfg.DefaultVoice = defaultID.String()
 	return cfg, nil
 }
 
@@ -314,7 +316,11 @@ func run() error {
 		miliVoices = eng.Voices()
 		miliVoiceEntries = mili.VoiceEntries(miliVoices)
 		miliHealthy = eng.Healthy
-		if mili.IsVoice(cfg.DefaultVoice) && !slices.Contains(miliVoices, mili.BaseVoice(cfg.DefaultVoice)) {
+		defaultID, err := voiceid.Parse(cfg.DefaultVoice)
+		if err != nil {
+			return fmt.Errorf("DEFAULT_VOICE 不合法：%w", err)
+		}
+		if defaultID.Engine == voiceid.EngineMili && !slices.Contains(miliVoices, defaultID.Base) {
 			return fmt.Errorf("DEFAULT_VOICE 的 mili 音色不存在：%s", cfg.DefaultVoice)
 		}
 		miliSynth = tts.New(tts.Config{

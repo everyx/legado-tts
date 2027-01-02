@@ -51,7 +51,7 @@ func newMiliTestEnv(t *testing.T, enabled bool, miliMaxText int) *miliTestEnv {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	edgeStream := &recorderStreamer{}
 	edgeSynth := tts.New(tts.Config{
-		DefaultVoice: "zh-CN-YunxiNeural", MaxTextRunes: 100, ChunkMaxRunes: 20, ChunkBytes: 200,
+		DefaultVoice: "edge-zh-CN-YunxiNeural", MaxTextRunes: 100, ChunkMaxRunes: 20, ChunkBytes: 200,
 		MaxConcurrency: 2, QueueTimeout: 200 * time.Millisecond, ChunkTimeout: 2 * time.Second,
 		RetryBudget: 100 * time.Millisecond, Logger: logger,
 	}, edgeStream)
@@ -74,8 +74,8 @@ func newMiliTestEnv(t *testing.T, enabled bool, miliMaxText int) *miliTestEnv {
 	}
 	fetch := func(ctx context.Context) ([]voices.Voice, error) {
 		return []voices.Voice{
-			{ShortName: "zh-CN-YunxiNeural", Locale: "zh-CN", Gender: "Male", FriendlyName: "Yunxi"},
-			{ShortName: "zh-CN-XiaoyiNeural", Locale: "zh-CN", Gender: "Female", FriendlyName: "Xiaoyi"},
+			{ShortName: "edge-zh-CN-YunxiNeural", Locale: "zh-CN", Gender: "Male", FriendlyName: "Yunxi"},
+			{ShortName: "edge-zh-CN-XiaoyiNeural", Locale: "zh-CN", Gender: "Female", FriendlyName: "Xiaoyi"},
 		}, nil
 	}
 	voiceSvc := voices.NewWithStatic(fetch, time.Hour, static)
@@ -85,7 +85,7 @@ func newMiliTestEnv(t *testing.T, enabled bool, miliMaxText int) *miliTestEnv {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		DefaultVoice:     "zh-CN-YunxiNeural",
+		DefaultVoice:     "edge-zh-CN-YunxiNeural",
 		MaxTextRunes:     100,
 		Synthesizer:      edgeSynth,
 		Voices:           voiceSvc,

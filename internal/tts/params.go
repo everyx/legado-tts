@@ -7,17 +7,19 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/everyx/legado-tts/internal/mili"
+	"github.com/everyx/legado-tts/internal/voiceid"
 )
 
 // Params 是归一化后的合成参数，格式与 edge-tts-go 的 prosody 语法一致。
 type Params struct {
-	Voice  string
-	Rate   string
-	Volume string
-	Pitch  string
-	Format string
-	Stream bool
+	Engine    voiceid.Engine
+	Voice     string // canonical prefixed voice ID, e.g. edge-zh-CN-XiaoyiNeural
+	BaseVoice string // upstream/base voice ID without prefix
+	Rate      string
+	Volume    string
+	Pitch     string
+	Format    string
+	Stream    bool
 }
 
 // RawParams 是外部请求传入的原始值，空字符串表示未提供。
@@ -45,7 +47,6 @@ const (
 )
 
 var (
-	voiceRe     = regexp.MustCompile(`^[A-Za-z0-9-]{2,64}$`)
 	rateRe      = regexp.MustCompile(`^([+-]?)(\d+)%$`)
 	pitchRe     = regexp.MustCompile(`^([+-]?)(\d+)(Hz|hz|HZ|%)$`)
 	formatNames = map[string]bool{FormatMP3: true, FormatMP3HQ: true, FormatWebM: true, FormatWAV: true}
@@ -53,21 +54,20 @@ var (
 
 // NormalizeParams 校验并归一化请求参数；defaultVoice 在请求未带 voice 时生效。
 func NormalizeParams(raw RawParams, defaultVoice string) (Params, error) {
-	p := Params{Voice: strings.TrimSpace(raw.Voice), Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatMP3}
+	p := Params{Rate: "+0%", Volume: "+0%", Pitch: "+0Hz", Format: FormatMP3}
 
-	if p.Voice == "" {
-		p.Voice = defaultVoice
+	rawVoice := strings.TrimSpace(raw.Voice)
+	if rawVoice == "" {
+		rawVoice = defaultVoice
 	}
-	if !voiceRe.MatchString(p.Voice) {
-		return Params{}, errBad("voice 不合法：只允许字母、数字和连字符（2-64 个字符）")
+	id, err := voiceid.Parse(rawVoice)
+	if err != nil {
+		return Params{}, errBad("voice 不合法：" + err.Error())
 	}
-	isMili := mili.IsVoice(p.Voice)
-	if isMili && len(p.Voice) == len(mili.VoicePrefix) {
-		return Params{}, errBad("mili 音色名不能为空")
-	}
-	if !isMili && strings.HasPrefix(strings.ToLower(p.Voice), mili.VoicePrefix) {
-		return Params{}, errBad("mili 音色前缀必须为小写 mili-")
-	}
+	p.Engine = id.Engine
+	p.Voice = id.String()
+	p.BaseVoice = id.Base
+	isMili := id.Engine == voiceid.EngineMili
 	if isMili {
 		p.Format = FormatWAV
 	}
@@ -144,6 +144,18 @@ func NormalizeParams(raw RawParams, defaultVoice string) (Params, error) {
 	}
 
 	return p, nil
+}
+
+// validateParamsVoice 确认 Params 的 Engine/Voice/BaseVoice 三字段一致，避免内部构造错误导致缓存与上游音色错位。
+func validateParamsVoice(p Params) error {
+	id, err := voiceid.Parse(p.Voice)
+	if err != nil {
+		return errBad("voice 不合法：" + err.Error())
+	}
+	if id.Engine != p.Engine || id.String() != p.Voice || id.Base != p.BaseVoice {
+		return errBad("voice 参数不一致：engine=" + string(p.Engine) + " voice=" + p.Voice + " base=" + p.BaseVoice)
+	}
+	return nil
 }
 
 // ContentType 返回该输出格式对应的 MIME 类型。

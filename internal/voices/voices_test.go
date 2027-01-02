@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	edge_tts "github.com/wujunwei928/edge-tts-go/edge_tts"
 )
 
 func TestListCachesAndRefreshes(t *testing.T) {
@@ -17,11 +19,11 @@ func TestListCachesAndRefreshes(t *testing.T) {
 	fetch := func(ctx context.Context) ([]Voice, error) {
 		n := calls.Add(1)
 		if n == 1 {
-			return []Voice{{ShortName: "zh-CN-YunxiNeural", Locale: "zh-CN"}}, nil
+			return []Voice{{ShortName: "edge-zh-CN-YunxiNeural", Locale: "zh-CN"}}, nil
 		}
 		return []Voice{
-			{ShortName: "zh-CN-YunxiNeural", Locale: "zh-CN"},
-			{ShortName: "zh-CN-XiaoyiNeural", Locale: "zh-CN"},
+			{ShortName: "edge-zh-CN-YunxiNeural", Locale: "zh-CN"},
+			{ShortName: "edge-zh-CN-XiaoyiNeural", Locale: "zh-CN"},
 		}, nil
 	}
 	s := New(fetch, time.Hour)
@@ -36,10 +38,10 @@ func TestListCachesAndRefreshes(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("expected 1 fetch, got %d", calls.Load())
 	}
-	if _, exists := s.Check("zh-CN-YunxiNeural"); !exists {
+	if _, exists := s.Check("edge-zh-CN-YunxiNeural"); !exists {
 		t.Fatal("voice should exist")
 	}
-	if known, exists := s.Check("zh-CN-XiaoyiNeural"); !known || exists {
+	if known, exists := s.Check("edge-zh-CN-XiaoyiNeural"); !known || exists {
 		t.Fatalf("Xiaoyi should be not exist yet: %v %v", known, exists)
 	}
 
@@ -60,12 +62,12 @@ func TestListCachesAndRefreshes(t *testing.T) {
 	}
 	// 等待刷新完成
 	for time.Now().Before(deadline) {
-		if known, exists := s.Check("zh-CN-XiaoyiNeural"); known && exists {
+		if known, exists := s.Check("edge-zh-CN-XiaoyiNeural"); known && exists {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if known, exists := s.Check("zh-CN-XiaoyiNeural"); !known || !exists {
+	if known, exists := s.Check("edge-zh-CN-XiaoyiNeural"); !known || !exists {
 		t.Fatalf("refreshed voice missing: known=%v exists=%v", known, exists)
 	}
 }
@@ -76,7 +78,7 @@ func TestListNoCacheErrorAndRetry(t *testing.T) {
 		if calls.Add(1) == 1 {
 			return nil, errors.New("network down")
 		}
-		return []Voice{{ShortName: "zh-CN-YunxiNeural"}}, nil
+		return []Voice{{ShortName: "edge-zh-CN-YunxiNeural"}}, nil
 	}
 	s := New(fetch, time.Hour)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -99,7 +101,7 @@ func TestListRefreshFailureKeepsOld(t *testing.T) {
 	now := func() time.Time { return time.Unix(0, clockNanos.Load()).UTC() }
 	fetch := func(ctx context.Context) ([]Voice, error) {
 		if calls.Add(1) == 1 {
-			return []Voice{{ShortName: "zh-CN-YunxiNeural"}}, nil
+			return []Voice{{ShortName: "edge-zh-CN-YunxiNeural"}}, nil
 		}
 		return nil, errors.New("down")
 	}
@@ -118,7 +120,7 @@ func TestListRefreshFailureKeepsOld(t *testing.T) {
 	if !s.Cached() {
 		t.Fatal("cache lost after failed refresh")
 	}
-	if _, exists := s.Check("zh-CN-YunxiNeural"); !exists {
+	if _, exists := s.Check("edge-zh-CN-YunxiNeural"); !exists {
 		t.Fatal("old voice missing after failed refresh")
 	}
 }
@@ -129,7 +131,7 @@ func TestListWaitsForInFlightRefresh(t *testing.T) {
 	fetch := func(ctx context.Context) ([]Voice, error) {
 		close(started)
 		<-release
-		return []Voice{{ShortName: "zh-CN-YunxiNeural"}}, nil
+		return []Voice{{ShortName: "edge-zh-CN-YunxiNeural"}}, nil
 	}
 	s := New(fetch, time.Hour)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -161,14 +163,14 @@ func TestListWaitsForInFlightRefresh(t *testing.T) {
 
 func TestFilter(t *testing.T) {
 	list := []Voice{
-		{ShortName: "zh-CN-YunxiNeural", Locale: "zh-CN", FriendlyName: "Yunxi"},
-		{ShortName: "zh-CN-XiaoyiNeural", Locale: "zh-CN", FriendlyName: "Xiaoyi"},
-		{ShortName: "en-US-EmmaMultilingualNeural", Locale: "en-US", FriendlyName: "Emma"},
+		{ShortName: "edge-zh-CN-YunxiNeural", Locale: "zh-CN", FriendlyName: "Yunxi"},
+		{ShortName: "edge-zh-CN-XiaoyiNeural", Locale: "zh-CN", FriendlyName: "Xiaoyi"},
+		{ShortName: "edge-en-US-EmmaMultilingualNeural", Locale: "en-US", FriendlyName: "Emma"},
 	}
 	if got := Filter(list, "zh-cn", ""); len(got) != 2 {
 		t.Fatalf("locale filter got %d", len(got))
 	}
-	if got := Filter(list, "", "xiaoyi"); len(got) != 1 || got[0].ShortName != "zh-CN-XiaoyiNeural" {
+	if got := Filter(list, "", "xiaoyi"); len(got) != 1 || got[0].ShortName != "edge-zh-CN-XiaoyiNeural" {
 		t.Fatalf("q filter got %v", got)
 	}
 	if got := Filter(list, "zh-CN", "neural"); len(got) != 2 {
@@ -176,5 +178,27 @@ func TestFilter(t *testing.T) {
 	}
 	if got := Filter(list, "", "en-"); len(got) != 1 {
 		t.Fatalf("q filter on locale got %v", got)
+	}
+}
+
+func TestEdgeVoiceGetsPrefix(t *testing.T) {
+	got := edgeVoice(edge_tts.Voice{
+		ShortName:    "zh-CN-XiaoyiNeural",
+		Gender:       "Female",
+		Locale:       "zh-CN",
+		FriendlyName: "Xiaoyi",
+		VoiceTag: edge_tts.VoiceTag{
+			ContentCategories:  []string{"General"},
+			VoicePersonalities: []string{"Friendly"},
+		},
+	})
+	if got.ShortName != "edge-zh-CN-XiaoyiNeural" {
+		t.Fatalf("ShortName=%q", got.ShortName)
+	}
+	if got.FriendlyName != "Xiaoyi" || got.Locale != "zh-CN" || got.Gender != "Female" {
+		t.Fatalf("voice=%+v", got)
+	}
+	if len(got.ContentCategories) != 1 || len(got.VoicePersonalities) != 1 {
+		t.Fatalf("tags=%+v", got)
 	}
 }

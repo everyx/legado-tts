@@ -17,7 +17,7 @@ func TestStaticVoicesSurviveEdgeFailureAndRetrySoon(t *testing.T) {
 		if fail || n == 1 {
 			return nil, errors.New("edge down")
 		}
-		return []Voice{{ShortName: "zh-CN-YunxiNeural", Locale: "zh-CN", Gender: "Male"}}, nil
+		return []Voice{{ShortName: "edge-zh-CN-YunxiNeural", Locale: "zh-CN", Gender: "Male"}}, nil
 	}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	var clockNanos atomic.Int64
@@ -39,7 +39,7 @@ func TestStaticVoicesSurviveEdgeFailureAndRetrySoon(t *testing.T) {
 	if known, exists := s.Check("mili-suqing"); !known || !exists {
 		t.Fatalf("static voice check known=%v exists=%v", known, exists)
 	}
-	if known, exists := s.Check("zh-CN-YunxiNeural"); known || exists {
+	if known, exists := s.Check("edge-zh-CN-YunxiNeural"); known || exists {
 		t.Fatalf("edge voice must stay unknown in static-only mode: known=%v exists=%v", known, exists)
 	}
 
@@ -59,7 +59,7 @@ func TestStaticVoicesSurviveEdgeFailureAndRetrySoon(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if calls.Load() >= 2 {
-			if known, exists := s.Check("zh-CN-YunxiNeural"); known && exists {
+			if known, exists := s.Check("edge-zh-CN-YunxiNeural"); known && exists {
 				break
 			}
 		}
@@ -68,13 +68,13 @@ func TestStaticVoicesSurviveEdgeFailureAndRetrySoon(t *testing.T) {
 	if calls.Load() < 2 {
 		t.Fatalf("static fallback did not retry edge after 30s, calls=%d", calls.Load())
 	}
-	if known, exists := s.Check("zh-CN-YunxiNeural"); !known || !exists {
+	if known, exists := s.Check("edge-zh-CN-YunxiNeural"); !known || !exists {
 		t.Fatalf("edge voice missing after recovery: known=%v exists=%v", known, exists)
 	}
 	if known, exists := s.Check("mili-suqing"); !known || !exists {
 		t.Fatalf("static voice missing after merge: known=%v exists=%v", known, exists)
 	}
-	if known, exists := s.Check("zh-CN-Ghost"); !known || exists {
+	if known, exists := s.Check("edge-zh-CN-Ghost"); !known || exists {
 		t.Fatalf("after full edge fetch unknown should be known-not-exists: known=%v exists=%v", known, exists)
 	}
 }
@@ -82,10 +82,10 @@ func TestStaticVoicesSurviveEdgeFailureAndRetrySoon(t *testing.T) {
 func TestStaticVoicesMergedWithEdgeSuccess(t *testing.T) {
 	static := []Voice{
 		{ShortName: "mili-suqing", Locale: "zh-CN"},
-		{ShortName: "zh-CN-YunxiNeural", Locale: "zh-CN", FriendlyName: "static-should-not-win"},
+		{ShortName: "edge-zh-CN-YunxiNeural", Locale: "zh-CN", FriendlyName: "static-should-not-win"},
 	}
 	fetch := func(ctx context.Context) ([]Voice, error) {
-		return []Voice{{ShortName: "zh-CN-YunxiNeural", Locale: "zh-CN", FriendlyName: "edge-wins"}}, nil
+		return []Voice{{ShortName: "edge-zh-CN-YunxiNeural", Locale: "zh-CN", FriendlyName: "edge-wins"}}, nil
 	}
 	s := NewWithStatic(fetch, time.Hour, static)
 	list, err := s.List(context.Background())
@@ -95,7 +95,7 @@ func TestStaticVoicesMergedWithEdgeSuccess(t *testing.T) {
 	if len(list) != 2 {
 		t.Fatalf("merged list=%+v", list)
 	}
-	if list[0].ShortName != "zh-CN-YunxiNeural" || list[0].FriendlyName != "edge-wins" {
+	if list[0].ShortName != "edge-zh-CN-YunxiNeural" || list[0].FriendlyName != "edge-wins" {
 		t.Fatalf("edge voice should win duplicate: %+v", list[0])
 	}
 	if list[1].ShortName != "mili-suqing" {
